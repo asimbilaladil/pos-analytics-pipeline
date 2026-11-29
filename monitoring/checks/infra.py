@@ -63,6 +63,97 @@ def resources(ctx) -> list[CheckResult]:
     return out
 
 
+def mounts(ctx) -> list[CheckResult]:
+    """Required mounts (infra.required_mounts), e.g. the backup Volume.
+
+    The backup units refuse to run without their mount (AssertPathIsMountPoint),
+    which leaves them inactive -- not failed -- so a detached Volume used to
+    surface only as a stale backup a day later. This reads /proc/self/mountinfo
+    every health pass and compares the device actually mounted at the path with
+    the block device of the expected filesystem UUID."""
+    c = ctx.cfg["infra"]
+    out = []
+    req = c.get("required_mounts") or []
+    if not req:
+        return out
+    try:
+        table = ctx.mountinfo()
+    except OSError as e:
+        table, err = None, f"{type(e).__name__}: {e}"
+    for m in req:
+        path, uuid = m["path"], m.get("uuid")
+        label = m.get("label") or path
+        base = dict(source=SRC_INFRA, check="mount", qualifier=path,
+                    expected=f"{label} mounted read-write at {path}"
+                             + (f" from filesystem UUID {uuid}" if uuid else ""))
+        sev = m.get("severity") or c["mount_severity"]
+        acts = ["`findmnt " + path + "`; `lsblk -f`; check the Volume is attached in the provider "
+                "console, then `mount -a` (the fstab entries are nofail).",
+                "Backups are refused while it is missing (the units assert the mount point); "
+                "nothing is written to the root disk."]
+
+        def fail(cat, title, actual, ev=None):
+            out.append(CheckResult(state=FAIL, severity=sev, category=cat, title=title,
+                                   actual=actual, evidence=ev or {}, actions=acts, **base))
+        if table is None:
+            fail("mount_unknown", f"Cannot read the mount table for {label}", err)
+            continue
+        here = [e for e in table if e["mount_point"] == path]
+        expected_dev = ctx.uuid_device(uuid) if uuid else None
+        ev = {"expected_uuid": uuid, "expected_device": expected_dev,
+              "mounted": here[-1] if here else None}
+        if not here:
+            fail("mount_missing", f"{label} is not mounted", f"nothing mounted at {path}", ev)
+            continue
+        e = here[-1]                           # the last entry is the visible one
+        opts = set(e["options"].split(","))
+        if uuid and expected_dev is None:
+            fail("mount_device_missing", f"{label}: its disk is not attached",
+                 f"no block device for UUID {uuid}; {path} shows {e['source']}", ev)
+        elif uuid and e["dev"] != expected_dev:
+            fail("mount_wrong_device", f"{label} is mounted from the wrong device",
+                 f"{path} is {e['source']} ({e['dev']}), expected {expected_dev}", ev)
+        elif m.get("root") and e["root"] != m["root"]:
+            fail("mount_wrong_root", f"{label} is bound from the wrong directory",
+                 f"{path} binds {e['root']}, expected {m['root']}", ev)
+        elif "ro" in opts:
+            fail("mount_read_only", f"{label} is mounted read-only", e["options"], ev)
+        else:
+            out.append(CheckResult(state=OK, title=f"{label} mounted",
+                                   actual=f"{e['source']}{'[' + e['root'] + ']' if e['root'] != '/' else ''} "
+                                          f"{e['fstype']} rw", evidence=ev, **base))
+    return out
+
+
+def _unescape_mount(s: str) -> str:
+    # mountinfo escapes space, tab, newline and backslash as \ooo octal
+    import re
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def read_mountinfo(path: str = "/proc/self/mountinfo") -> list[dict]:
+    out = []
+    with open(path) as fh:
+        for line in fh:
+            pre, sep, post = line.rstrip("\n").partition(" - ")
+            f, p = pre.split(), post.split()
+            if not sep or len(f) < 6 or len(p) < 2:
+                continue
+            out.append({"dev": f[2], "root": _unescape_mount(f[3]),
+                        "mount_point": _unescape_mount(f[4]), "options": f[5],
+                        "fstype": p[0], "source": _unescape_mount(p[1])})
+    return out
+
+
+def uuid_device(uuid: str) -> str | None:
+    """'major:minor' of the block device holding filesystem UUID, or None."""
+    try:
+        st = os.stat(os.path.join("/dev/disk/by-uuid", uuid))
+    except OSError:
+        return None
+    return f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+
+
 def mem_available_mb() -> int | None:
     try:
         with open("/proc/meminfo") as fh:

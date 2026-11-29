@@ -44,6 +44,7 @@ def registry() -> list[CheckSpec]:
         CheckSpec("services.units", ("health",), services.units),
         CheckSpec("services.http", ("health",), services.http),
         CheckSpec("infra.resources", ("health",), infra.resources),
+        CheckSpec("infra.mounts", ("health",), infra.mounts),
         CheckSpec("mcp.health", ("health",), mcp.health),
         CheckSpec("chat.stuck_jobs", ("health",), chat.stuck_jobs, needs_pg=True),
         # Each tier checks the OTHER tiers (and the summary): a dead tier is

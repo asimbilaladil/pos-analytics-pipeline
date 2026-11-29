@@ -231,6 +231,39 @@ New setting `infra.backup_status_glob`. When set:
 
 Nobody closes it by hand.
 
+### Backup Volume mount health (`infra.mounts`)
+
+Backups live on a separate Hetzner Volume, bind-mounted at `/var/backups/laynes`.
+Both backup units assert the mount (`AssertPathIsMountPoint`). When the assertion
+fails, the unit is **inactive, not failed**, and nothing is written to the root
+disk. Without a mount check, a detached Volume showed up only as a missing or
+stale scheduled backup, up to the next data-tier pass and with the wrong cause.
+
+`infra.required_mounts` makes it a direct, 5-minute health-tier check. It reads
+`/proc/self/mountinfo` and compares the device mounted at the path with the
+block device of the expected filesystem UUID (`/dev/disk/by-uuid/<uuid>`):
+
+| Finding | Category | Severity |
+|---|---|---|
+| nothing mounted at the path | `mount_missing` | HIGH |
+| the UUID's disk is not attached | `mount_device_missing` | HIGH |
+| path served by another device (e.g. the root disk) | `mount_wrong_device` | HIGH |
+| right disk, wrong bound directory | `mount_wrong_root` | HIGH |
+| mounted read-only (ext4 `errors=remount-ro`) | `mount_read_only` | HIGH |
+| mount table unreadable | `mount_unknown` | HIGH |
+
+```toml
+# at the END of the [infra] section (keys after a [[...]] header belong to it)
+[[infra.required_mounts]]
+path = "/var/backups/laynes"
+uuid = "25fa3e90-cf69-450f-a71f-133ab987f7bd"
+root = "/laynes-backups"
+label = "Backup volume"
+```
+
+The check is opt-in: with no entries it produces no results. It weakens nothing:
+the units keep their mount assertion.
+
 ## Install (each step needs approval; see Approvals)
 
 ```bash
