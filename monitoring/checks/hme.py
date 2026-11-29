@@ -16,13 +16,22 @@ After retry_ready, anything still unreconciled or unverified -> HIGH, which is
 what pushes an alert. A morning mismatch that the retry fixes therefore never
 alerts, and a persistent one alerts once, after the retry.
 
+A day whose network run failed ONLY on per-store checks is reconciled once every
+store those checks name is VERIFIED again (a store-scoped backfill re-extracted
+and reconciled it); a check that cannot be attributed to stores keeps it failed.
+A store-day the business CONFIRMED closed (closures.store_days) is ACCEPTED when
+HME has no data for it -- never when its figures disagree.
+
 Sources of truth: hme_ingest_run (network, store_scope IS NULL), the trust view
 v_hme_store_day_trust_llm (per store-day: exactly what AI Chat and MCP serve),
 and hme_store_ingest_result (the reason a store-day is not VERIFIED).
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 from .. import clock
+from ..config import closed_store_day
 from ..model import (ACCEPTED, CRITICAL, FAIL, HIGH, OK, PENDING, SRC_HME, WARNING,
                      CheckResult)
 from ..pg import rows
@@ -76,11 +85,58 @@ def _goal_stores(run) -> list[str]:
     return []
 
 
+def _repaired_stores(latest, trust, mapped, d) -> list[str] | None:
+    """HME store numbers a store-scoped repair fixed, when that explains EVERY
+    failed check of the latest network run; otherwise None (fail closed).
+
+    A check qualifies only if it names the stores that differed and each named
+    store maps to a VERIFIED establishment that is VERIFIED again for the day.
+    Network-total checks (no store list) can never be repaired this way."""
+    failed = [c for c in (latest.get("reconciliation_detail") or {}).get("checks", [])
+              if c.get("ok") is False]
+    if not failed:
+        return None
+    by_number = {str(m["hme_store_number"]): m["establishment_id"] for m in mapped}
+    repaired: set[str] = set()
+    for c in failed:
+        named = c.get("stores") or []
+        if not named:
+            return None
+        for n in named:
+            est = by_number.get(str(n))
+            t = trust.get((est, d)) if est is not None else None
+            if not t or t["trust_status"] != "VERIFIED":
+                return None
+            repaired.add(str(n))
+    return sorted(repaired)
+
+
+def days_to_check(ctx, cfg) -> list[date]:
+    """The lookback window PLUS the day of every still-open HME incident that
+    has aged out of it (up to recheck_open_max_days). An incident resolves only
+    when its own key is evaluated again and passes, so without this a store-day
+    repaired after it left the window stayed OPEN forever (same defect as the
+    Revel re-check, PR #46). Same verdict code; nothing resolves without evidence."""
+    days = clock.closed_business_days(ctx.now, cfg["lookback_days"])
+    today = clock.chicago(ctx.now).date()
+    oldest = today - timedelta(days=cfg["recheck_open_max_days"])
+    extra = set()
+    for check in (CHECK_DAY, CHECK_STORE):
+        for inc in ctx.store.active_incidents(SRC_HME, check):
+            try:
+                d = date.fromisoformat(inc["business_date"] or "")
+            except ValueError:
+                continue
+            if d not in days and oldest <= d < today:
+                extra.add(d)
+    return days + sorted(extra, reverse=True)
+
+
 def days(ctx) -> list[CheckResult]:
     cfg = ctx.cfg["hme"]
     pg = ctx.pg()
-    lookback = clock.closed_business_days(ctx.now, cfg["lookback_days"])
-    lo, hi = lookback[-1], lookback[0]
+    lookback = days_to_check(ctx, cfg)
+    lo, hi = min(lookback), max(lookback)
     p = {"lo": lo, "hi": hi}
     runs: dict[str, list[dict]] = {}
     for r in rows(pg, _RUNS_SQL, p):
@@ -141,6 +197,12 @@ def days(ctx) -> list[CheckResult]:
         elif latest["reconciliation_ok"]:
             out.append(CheckResult(state=OK, title="HME network reconciled", evidence=ev,
                                    actual=f"run {latest['run_id']} reconciled", **net))
+        elif (repaired := _repaired_stores(latest, trust, mapped, d)) is not None:
+            ev["repaired_hme_stores"] = repaired
+            out.append(CheckResult(
+                state=OK, title="HME network reconciled after store-scoped repair", evidence=ev,
+                actual=(f"run {latest['run_id']} failed only on store(s) {', '.join(repaired)}, "
+                        f"now VERIFIED"), **net))
         elif not after_retry and settling_only:
             out.append(CheckResult(state=PENDING, category="settling",
                                    title="HME source settling; scheduled retry pending",
@@ -159,7 +221,8 @@ def days(ctx) -> list[CheckResult]:
 
         for m in mapped:
             out.append(_store_result(m, d, trust, results, after_retry, accepted_stores,
-                                     settling_only, latest))
+                                     settling_only, latest,
+                                     closed_store_day(ctx.cfg, m["establishment_id"], d)))
     ctx.source_status(SRC_HME, last_ok, {
         "mapped_stores": len(mapped),
         # Authoritative coverage for the dashboard: active VERIFIED hme_store_mapping rows.
@@ -182,7 +245,8 @@ def _store_pending(m, d, title) -> CheckResult:
                        business_date=d, title=title)
 
 
-def _store_result(m, d, trust, results, after_retry, accepted, settling_only, latest):
+def _store_result(m, d, trust, results, after_retry, accepted, settling_only, latest,
+                  closed=None):
     est = m["establishment_id"]
     base = dict(source=SRC_HME, check=CHECK_STORE, store_id=est, store_name=m["store_name"],
                 business_date=d, expected="store-day VERIFIED")
@@ -198,6 +262,10 @@ def _store_result(m, d, trust, results, after_retry, accepted, settling_only, la
     ev = {"hme_store_number": m["hme_store_number"], "trust_status": (t or {}).get("trust_status"),
           "store_result_status": status, "store_result_reason": reason, "detail": detail,
           "run_id": res.get("run_id")}
+    if closed and reason in (None, "NO_DATA"):
+        # Confirmed closure AND HME has no figures for the store: nothing is missing.
+        # (VERIFIED figures returned OK above; a mismatch / NO_ACCESS is never accepted.)
+        return CheckResult(state=ACCEPTED, title=f"Closed: {closed}", evidence=ev, **base)
     if latest is None and not t:
         # The day-level incident already covers a missing run; the store has no data yet.
         return CheckResult(state=PENDING if not after_retry else FAIL,

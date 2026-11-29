@@ -96,6 +96,42 @@ How HME settles through the day:
 4. **Non-settling check failing in the morning** (goal D, row sums): it is a
    WARNING until the retry window, then it is escalated to HIGH.
 
+### Store closures versus missing data
+
+A store that did not trade produces no Revel orders and no HME cars, exactly
+like a store whose data failed to arrive. The monitor therefore never infers a
+closure: a no-data store-day stays `FAIL` / HIGH until the business confirms it.
+
+Thanksgiving 2026 (11-26) evidence pattern for a genuine closure, all three
+independent: Revel had no orders after the overnight tail (before about 03:00);
+no labour shift **started** that day (only carry-over hours from shifts that
+began the night before); and the date-filtered HME report returned no rows for
+the store, while the other stores returned theirs with the date filter verified.
+
+Once a manager confirms, record it per store and date in `/etc/laynes/monitor.toml`:
+
+```toml
+[closures.store_days."2026-11-26"]
+26 = "Thanksgiving: closed -- confirmed by <manager>, <date>"
+```
+
+The key is the Revel establishment id. A closure accepts **only** a no-data
+verdict for exactly that store and date: Revel `no_data` and HME `no_data` or
+missing. A listed store that did trade still reports its real figures, and a
+reconciliation mismatch or payment-timing difference is never accepted. Use
+`revel.accepted_closed_dates` only when every store was closed.
+
+### HME store-scoped repairs and aged-out incidents
+
+- A network run that failed only on per-store checks, which name the stores
+  that differed, counts as reconciled once every named store is VERIFIED again
+  after a store-scoped backfill (`hme_backfill.py --only-store`).
+- A failed network-total check, or an unmapped or still-unverified store,
+  keeps the day failed (fail closed).
+- Open HME incidents older than `hme.lookback_days` are re-checked by the same
+  verdict code, up to `hme.recheck_open_max_days` (35). They can then resolve
+  on evidence instead of staying OPEN forever.
+
 ## Monitor execution status
 
 Each tier run is a `monitor_runs` row. Its `status` follows the CLI exit code,

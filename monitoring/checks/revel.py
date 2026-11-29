@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 
 from .. import clock
+from ..config import closed_store_day
 from ..model import (ACCEPTED, CRITICAL, FAIL, HIGH, OK, PENDING, SRC_REVEL, WARNING,
                      CheckResult)
 from ..pg import rows
@@ -184,10 +185,11 @@ def reconciliation(ctx) -> list[CheckResult]:
         for s in stores:                  # an active store with no row at all
             if s["id"] in seen or s["id"] in accepted:
                 continue
-            if closed:
+            why = closed or closed_store_day(ctx.cfg, s["id"], d)
+            if why:
                 out.append(CheckResult(source=SRC_REVEL, check=CHECK_RECON, state=ACCEPTED,
                                        store_id=s["id"], store_name=s["name"], business_date=d,
-                                       title=f"Closed: {closed}"))
+                                       title=f"Closed: {why}"))
             else:
                 hard += 1
                 out.append(CheckResult(
@@ -248,9 +250,10 @@ def _classify(ctx, s, d, tol, cfg, accepted) -> CheckResult:
     if s["revel_status"] == "PASS":
         return CheckResult(state=OK, title="Reconciled", evidence=ev, **base)
     cat = s.get("failure_category") or "reconciliation_mismatch"
-    if cat == "no_data" and d in cfg["accepted_closed_dates"]:
-        return CheckResult(state=ACCEPTED, title=f"Closed: {cfg['accepted_closed_dates'][d]}",
-                           evidence=ev, **base)
+    why = (cfg["accepted_closed_dates"].get(d) or closed_store_day(ctx.cfg, est, d)
+           if cat == "no_data" else None)
+    if why:
+        return CheckResult(state=ACCEPTED, title=f"Closed: {why}", evidence=ev, **base)
     actual = "; ".join(ev["failure_reasons"]) or cat
     if cat == "payment_timing":
         return CheckResult(

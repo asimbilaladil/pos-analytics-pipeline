@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import os
 import tomllib
-from datetime import time
+from datetime import date, time
 from zoneinfo import ZoneInfo
 
 CHICAGO = ZoneInfo("America/Chicago")
@@ -93,7 +93,16 @@ DEFAULTS: dict = {
         # {"YYYY-MM-DD": "reason"} days accepted as permanently unreconciled.
         "accepted_dates": {},
         "accepted_stores": {},
+        # OPEN HME incidents older than the window are re-checked (so they can
+        # resolve on evidence, e.g. after a store-scoped backfill), up to this age.
+        "recheck_open_max_days": 35,
     },
+    # Store-days CONFIRMED closed by the business (holiday, weather, remodel):
+    # {"YYYY-MM-DD": {"<establishment_id>": "reason -- who confirmed, when"}}.
+    # ONLY a no-data verdict for exactly that store and date is ACCEPTED (Revel
+    # no_data; HME no_data / missing). A store that did trade still reports its
+    # real data, and a reconciliation mismatch is never accepted by a closure.
+    "closures": {"store_days": {}},
     "r365": {
         # Weeks run Thursday-Wednesday; r365-weekly-ingest runs Thu 20:00 Chicago.
         "week_ready_local": "21:30",
@@ -227,8 +236,33 @@ def load(path: str | None = None, overrides: dict | None = None) -> dict:
     return cfg
 
 
+def closed_store_day(cfg: dict, establishment_id, business_date: str) -> str | None:
+    """The confirmed-closure reason for one store-day, or None."""
+    day = (cfg.get("closures") or {}).get("store_days", {}).get(str(business_date)) or {}
+    return day.get(str(establishment_id))
+
+
+def _validate_closures(cfg: dict) -> None:
+    sd = (cfg.get("closures") or {}).get("store_days", {})
+    if not isinstance(sd, dict):
+        raise ValueError("closures.store_days must be a table of dates")
+    for d, stores in sd.items():
+        try:
+            date.fromisoformat(d)
+        except (TypeError, ValueError):
+            raise ValueError(f"closures.store_days: bad date {d!r}") from None
+        if not isinstance(stores, dict) or not stores:
+            raise ValueError(f"closures.store_days.{d}: expected {{establishment_id = reason}}")
+        for est, reason in stores.items():
+            if not str(est).isdigit():
+                raise ValueError(f"closures.store_days.{d}: bad establishment id {est!r}")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError(f"closures.store_days.{d}.{est}: a reason (who confirmed) is required")
+
+
 def validate(cfg: dict) -> None:
     from .model import SEVERITIES
+    _validate_closures(cfg)
     for section, key in (("revel", "ready_after_local"), ("hme", "morning_ready_local"),
                          ("hme", "retry_ready_local"), ("r365", "week_ready_local")):
         parse_hhmm(cfg[section][key])

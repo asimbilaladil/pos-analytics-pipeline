@@ -26,6 +26,12 @@ morning_ready_local = "06:30"    # 05:30 run
 retry_ready_local = "10:45"      # 10:15 retry
 lookback_days = 7
 # accepted_dates = { "2026-10-06" = "account-wide HME outage, accepted 2026-11-xx" }
+recheck_open_max_days = 35      # re-check aged-out OPEN HME incidents up to this age
+
+# Store-days CONFIRMED closed by the business (establishment id = reason, who confirmed).
+# Accepts only a no-data verdict for exactly that store and date (Revel and HME).
+# [closures.store_days."2026-11-26"]
+# 26 = "Thanksgiving: closed -- confirmed by <manager>, <date>"
 
 [r365]
 week_ready_local = "21:30"       # Thu 20:00 weekly run
