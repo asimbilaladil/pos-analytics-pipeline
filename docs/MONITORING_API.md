@@ -126,11 +126,11 @@ dashboard shows the message; it never renders an empty all-clear.
 - **Financial** is the worst open `sales_reconciliation` / `network_reconciliation` incident,
   using the same chat_sql verdict, the same ±0.5% and the same severities. With none open,
   the newest evaluated day decides (RECONCILED only if every result is OK/ACCEPTED).
-  An older store-day that later activity re-opened (historical recheck,
+  An older store-day that a later change re-opened (historical recheck,
   `docs/MONITORING.md`) is an ordinary open incident here, listed in `dates`. Its
   evidence carries `historical_recheck` and `accounting_review_required`; no
   response field or rule changed. The network-level `revel:historical_recheck`
-  results (selection / rechecks / backlog) have no store and appear only in
+  results (selection / rechecks / backlog / expired) have no store and appear only in
   `open_incidents`.
 - **Exceptions:** business = categories `no_data`, `open_unpaid_tickets` (Revel and HME);
   financial = every other Revel reconciliation incident. Nothing is hidden: every open

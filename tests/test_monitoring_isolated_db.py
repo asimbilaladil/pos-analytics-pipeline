@@ -80,6 +80,7 @@ CREATE TABLE orders_v2 (id bigint PRIMARY KEY, establishment_id int, created_dat
 CREATE TABLE payments_v2 (id bigint PRIMARY KEY, order_id bigint, establishment_id int, amount numeric,
                           deleted bool, created_date timestamptz, updated_date timestamptz,
                           ingested_at timestamptz DEFAULT now());
+CREATE TABLE order_items_v2 (id bigint PRIMARY KEY, order_id bigint, deleted bool, is_voided bool);
 CREATE TABLE v_orders_classified (id bigint, establishment_id int, txn_class text,
     final_total numeric, item_count int, business_date date, closed bool,
     created_date timestamptz, pickup_time timestamptz);

@@ -66,6 +66,10 @@ class Context:
         self.mountinfo = mountinfo or infra_checks.read_mountinfo
         self.uuid_device = uuid_device or infra_checks.uuid_device
         self.source_updates: dict[str, tuple] = {}
+        # Monitor-store writes a check needs committed TOGETHER with its results
+        # (e.g. revel's "evaluated against this evidence" snapshots): applied inside
+        # the same transaction as apply_results, discarded if the check crashed.
+        self.store_writes: list = []
 
     def pg(self):
         if self._pg is None:
@@ -224,6 +228,7 @@ def run_tier(cfg: dict, tier: str, *, store: Store | None = None, now: datetime 
                 try:
                     results = spec.fn(ctx)
                 except PgUnavailable as e:
+                    ctx.store_writes.clear()
                     # PostgreSQL itself is down: infra.postgres reports it (CRITICAL).
                     # Do not pile a check_error incident per SQL check on top of it,
                     # but the check did NOT run: the pass is DEGRADED, never SUCCESS.
@@ -235,6 +240,7 @@ def run_tier(cfg: dict, tier: str, *, store: Store | None = None, now: datetime 
                     err = f"{type(e).__name__}: {e}"
                     log.error("check %s crashed:\n%s", spec.name, traceback.format_exc())
                     results = []
+                    ctx.store_writes.clear()
                     summary["checks_failed"] += 1
                     summary["crashed"].append(spec.name)
                 summary["checks_run"] += 1
@@ -242,11 +248,15 @@ def run_tier(cfg: dict, tier: str, *, store: Store | None = None, now: datetime 
                 try:
                     events += apply_results(store, cfg, results + [_check_error_result(spec, err)],
                                             now)
+                    for write in ctx.store_writes:
+                        write(store)
                     store.record_check_run(spec.name, now, err is None, time.monotonic() - t0, err)
                     store.commit()
                 except Exception:
                     store.rollback()
                     raise
+                finally:
+                    ctx.store_writes.clear()
                 summary["results"] += len(results)
                 if ctx._pg is not None:
                     ctx._pg.rollback()

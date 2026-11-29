@@ -1,48 +1,52 @@
 #!/usr/bin/env python3
-"""Historical Revel reconciliation rechecks driven by later source activity.
+"""Historical Revel reconciliation rechecks driven by the change journal (pure).
 
 Run:  venv/bin/python tests/test_monitoring_revel_historical.py   (exit 0 = pass)
 
-Pure: no database, no network. PostgreSQL is a routed fake, chat_sql's verdict is a
-fake breakdown, the incident store is in-memory SQLite. Every id and amount below is
-SYNTHETIC. The SQL and the monitor role's permissions are exercised against a real,
-isolated PostgreSQL by tests/test_monitoring_isolated_db.py.
+Pure: no database, no network. PostgreSQL is a routed fake returning change-journal
+rows (migration 68's v_monitor_revel_financial_activity), chat_sql's verdict is a fake
+breakdown, the incident store is in-memory SQLite. Every id and amount is SYNTHETIC.
+How the journal is WRITTEN (triggers on the real tables, real pipeline upserts, the
+completeness-repair write path) is proven on an isolated PostgreSQL by
+tests/test_monitoring_revel_historical_db.py; this file proves what the monitor
+DOES with the journal.
 
-Scenarios (numbered as in the change request):
-  1  Missouri City prepaid paid 11-19 for an 11-22 order
-  2  Missouri City prepaid paid 11-21 for an 11-25 order
-  3  Missouri City 11-27/28 cross-day ticket (inside the regular window)
-  4  Shepherd 11-25 refunds against earlier tickets
-  5  Pasadena midnight payment (11-27/28 regular; 11-24/25 historical)
-  6  Katy 11-23 payment refunded 11-24
-  7  Cypress prepaid for an 11-27 order
-  8  payment timestamp moving backward (synced after the last check)
-  9  duplicate payment updates
- 10  missing / incomplete payment-source evidence (fail closed)
- 11  a legitimately reconciled historical day
- 12  an older day outside the configured limit
- 13  repeat runs without duplicate incidents
- 14  failure followed by retry
- 15  existing incident preservation
- 16  AI Chat / MCP trust behaviour and accounting rules unchanged
+Change-request scenarios covered here (the rest are in the _db suite):
+  12 four-date limit with more than four pending dates
+  13 pending dates surviving far beyond any discovery window (no window exists)
+  14 a failed historical recheck retried successfully
+  15 repeated monitoring runs without duplicate work
+  17 source synchronization failure
+  18 monitoring view unavailable / change tracking incomplete
+  20 existing incident preservation
+  21 unexplained financial mismatch remains failing
+  22 accounting ±0.5% threshold unchanged
+  23 AI Chat / MCP financial trust behaviour unchanged
+  24 no sensitive record information exposed through monitoring APIs
+plus: prepaid / refund / void / midnight / item evidence mapped to the right days,
+no netting across days, FIFO (no starvation), EXPIRED (never silent), evidence read
+before evaluation (a change committed mid-run stays pending), crash discards the
+evidence snapshot, deferral in the ingestion window, kill switch, excluded stores.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
+os.environ.setdefault("LAYNES_MONITOR_CONFIG", "/nonexistent")
 
 from monitoring import config as mcfg  # noqa: E402
-from monitoring import engine  # noqa: E402
+from monitoring import engine, summary  # noqa: E402
 from monitoring.checks import revel  # noqa: E402
 from monitoring.config import CHICAGO  # noqa: E402
-from monitoring.model import ACCEPTED, FAIL, HIGH, OK, PENDING, WARNING, dedup_key  # noqa: E402
-from monitoring.store import Store  # noqa: E402
+from monitoring.model import FAIL, HIGH, OK, PENDING, WARNING, dedup_key  # noqa: E402
+from monitoring.store import Store, row_dict  # noqa: E402
 
 results: list[tuple[str, bool]] = []
 
@@ -79,9 +83,6 @@ class FakeCursor:
     def fetchall(self):
         return self._rows
 
-    def fetchone(self):
-        return self._rows[0] if self._rows else None
-
 
 class FakePG:
     def __init__(self, routes):
@@ -104,24 +105,25 @@ class FakeChatSql:
     def _ro_conn():
         raise AssertionError("chat_sql's own connection must not be used by the monitor")
 
-    def __init__(self):
-        self.days: dict[str, list] = {}
-        self.calls: list[tuple] = []
-        self.fail_on: set[str] = set()
+    def __init__(self, world):
+        self.world, self.days, self.calls, self.fail_on = world, {}, [], set()
 
     def revel_store_breakdown(self, s, e):
         self.calls.append((s, e))
+        if self.world.on_breakdown:
+            self.world.on_breakdown(s)
         if s in self.fail_on:
-            raise RuntimeError("synthetic breakdown failure")
+            raise RuntimeError("synthetic breakdown failure: order 70000001 / token abc")
         return {"stores": self.days.get(s, default_day())}
 
 
-# synthetic store ids / names (no production ids are needed for the logic)
 MC, SHEP, PAS, KATY, CYP = 901, 902, 903, 904, 905
 STORES = [{"id": MC, "name": "Store MC"}, {"id": SHEP, "name": "Store Shepherd"},
           {"id": PAS, "name": "Store Pasadena"}, {"id": KATY, "name": "Store Katy"},
           {"id": CYP, "name": "Store Cypress"}]
 NAMES = {s["id"]: s["name"] for s in STORES}
+ALL = {s["id"] for s in STORES}
+REGULAR_DATES = ("2026-11-26", "2026-11-27", "2026-11-28")
 
 
 def bd(est, status="PASS", cat=None, delta="+0.00%", reasons=()):
@@ -131,12 +133,16 @@ def bd(est, status="PASS", cat=None, delta="+0.00%", reasons=()):
 
 
 def default_day():
-    return [bd(s["id"]) for s in STORES]
+    return [bd(x) for x in sorted(ALL)]
+
+
+def day_with(*failing):
+    f = {r["establishment_id"]: r for r in failing}
+    return [f.get(x, bd(x)) for x in sorted(ALL)]
 
 
 def timing(est, pct="+3.10%"):
-    return bd(est, "FAIL", "payment_timing", pct,
-              [f"sales reconciliation off by {pct} ($+10.00); tolerance ±0.5%"])
+    return bd(est, "FAIL", "payment_timing", pct, [f"sales reconciliation off by {pct} ($+10.00); tolerance ±0.5%"])
 
 
 def mismatch(est, pct="-1.20%"):
@@ -144,49 +150,60 @@ def mismatch(est, pct="-1.20%"):
               [f"sales reconciliation off by {pct} ($-10.00); tolerance ±0.5%"])
 
 
-def act(est, kind, order_d, pay_d, at, n=1, arrived=None):
-    """One _ACTIVITY_SQL row (store x activity type x order date x payment date)."""
-    return {"establishment_id": est, "activity_type": kind,
-            "order_business_date": date.fromisoformat(order_d),
-            "payment_business_date": date.fromisoformat(pay_d) if pay_d else None,
-            "n": n, "last_activity_at": at, "arrived_at": arrived or at}
+def D(s):
+    return date.fromisoformat(s)
 
 
-NOW = ct(2026, 11, 29, 12, 0)          # 11-26..11-28 are the regular lookback days
-REGULAR = {date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 28)}
-OLDEST, NEWEST = date(2026, 10, 25), date(2026, 11, 25)
-ALL_OK = {s["id"] for s in STORES}
+def mark(est, kind, od, pd, at, n=1):
+    """One journal row (store x type x order date x payment date)."""
+    return {"establishment_id": est, "activity_type": kind, "order_business_date": D(od) if od else None,
+            "payment_business_date": D(pd) if pd else None, "first_changed_at": at,
+            "last_changed_at": at, "change_count": n}
+
+
+NOW = ct(2026, 11, 29, 12, 0)          # regular lookback: 11-26..11-28; historical: 10-25..11-25
+T = lambda d, h=12: ct(2026, 11, d, h)  # noqa: E731
+TRACK_OK = {"triggers_enabled": 9, "triggers_expected": 9, "mark_errors_7d": 0,
+            "last_mark_error_at": None, "tracking_since": ct(2026, 11, 20, 0)}
 
 
 class World:
-    """Fake PostgreSQL + chat_sql for one scenario."""
-
-    def __init__(self, activity=(), sync=None, activity_error=None):
-        self.activity = list(activity)
-        self.activity_error = activity_error
-        self.sync = sync if sync is not None else [
-            {"establishment_id": s["id"], "resource": r, "status": "success",
-             "last_success_at": NOW - timedelta(hours=8)}
-            for s in STORES for r in ("orders_v2", "payments_v2")]
-        self.cs = FakeChatSql()
+    def __init__(self, marks=(), sync=None):
+        self.marks = list(marks)
+        self.activity_error = None
+        self.tracking = dict(TRACK_OK)
+        self.on_breakdown = None
+        self.status = None
+        self.sync = sync if sync is not None else self.healthy_sync()
+        self.cs = FakeChatSql(self)
         self.pg = FakePG([
+            ("revel_historical_tracking", lambda p: self._guard() or [self.tracking]),
             ("revel_historical_activity", self._activity),
             ("revel_historical_sync_health", lambda p: self.sync),
             ("FROM establishments WHERE active", STORES),
             ("c.closed IS NOT TRUE", lambda p: [{"open_tickets": 0, "open_due": 0}]),
             ("closure_evidence", lambda p: [{"revel_real_orders": 5, "revel_trading_orders": 5,
-                                             "revel_first_order_local": None,
-                                             "revel_last_order_local": None,
+                                             "revel_first_order_local": None, "revel_last_order_local": None,
                                              "revel_synced_past_date": True, "hme_stored_rows": 0}]),
         ])
 
-    def _activity(self, p):
+    @staticmethod
+    def healthy_sync(now=NOW):
+        return [{"establishment_id": x, "resource": r, "status": "success",
+                 "last_success_at": now - timedelta(hours=8)} for x in ALL for r in ("orders_v2", "payments_v2")]
+
+    def _guard(self):
         if self.activity_error:
             raise self.activity_error
-        self.last_activity_params = p
-        return self.activity
 
-    def run(self, store, now=NOW, cfg=None, apply=True):
+    def _activity(self, p):
+        self._guard()
+        self.last_params = p
+        return [m for m in self.marks
+                if any(x is not None and p["lo"] <= x <= p["hi"]
+                       for x in (m["order_business_date"], m["payment_business_date"]))]
+
+    def run(self, store, now=NOW, cfg=None, crash=False):
         cfg = cfg or make_cfg()
         orig = revel._chat_sql
         revel._chat_sql = lambda ctx: self.cs
@@ -195,8 +212,14 @@ class World:
             res = revel.reconciliation(ctx)
         finally:
             revel._chat_sql = orig
-        if apply:
-            engine.apply_results(store, cfg, res, now)
+        if crash:                       # the engine drops buffered writes of a crashed check
+            ctx.store_writes.clear()
+            return res
+        store.begin()
+        engine.apply_results(store, cfg, res, now)
+        for w in ctx.store_writes:
+            w(store)
+        store.commit()
         self.status = ctx.source_updates.get(revel.SRC_HIST_STATUS)
         return res
 
@@ -208,7 +231,6 @@ def make_cfg(**revel_over):
 
 
 def hist(res, est=None, d=None):
-    """Store-day reconciliation results produced by the historical pass."""
     return [r for r in res if r.check == "sales_reconciliation" and r.evidence
             and "historical_recheck" in r.evidence
             and (est is None or r.store_id == est) and (d is None or r.business_date == d)]
@@ -218,376 +240,350 @@ def net(res, q):
     return next((r for r in res if r.check == "historical_recheck" and r.qualifier == q), None)
 
 
-def sel(activity, last_checked=None, max_dates=4, sync_ok=ALL_OK, regular=REGULAR):
-    return revel.select_historical(activity, oldest=OLDEST, newest=NEWEST, regular_days=regular,
-                                   last_checked=last_checked or {}, max_dates=max_dates,
-                                   sync_ok=sync_ok)
+def hcalls(w):
+    return [c for c in w.cs.calls if c[0] not in REGULAR_DATES]
 
 
-def picked(s):
-    return {(e, d) for d, ps in {**s["selected"], **s["backlog"]}.items() for e in ps}
+def incidents(st):
+    return st.db.execute("SELECT * FROM incidents").fetchall()
 
 
-T = lambda d, h=12: ct(2026, 11, d, h)  # noqa: E731
-
+BIG = make_cfg(historical_max_dates_per_run=20)
 
 # ═══════════════════════════════════════════════════════════════════════════
-print("1. prepaid: Missouri City paid 11-19 for an 11-22 order")
-a1 = [act(MC, "PAYMENT", "2026-11-22", "2026-11-19", T(28, 9))]
-s = sel(a1)
-check("both the order date and the payment date are selected", picked(s) == {(MC, "2026-11-22"), (MC, "2026-11-19")},
-      picked(s))
-w = World(a1)
-w.cs.days = {"2026-11-22": [timing(MC)] + [bd(x) for x in ALL_OK - {MC}],
-             "2026-11-19": [timing(MC, "-3.10%")] + [bd(x) for x in ALL_OK - {MC}]}
+print("A. evidence -> store-days (both business dates; no netting)")
+w = World([mark(MC, "PAYMENT", "2026-11-22", "2026-11-19", T(28, 9)),           # prepaid
+           mark(SHEP, "REFUND", "2026-11-09", "2026-11-25", T(27, 20), 3),       # refund vs old ticket
+           mark(KATY, "PAYMENT_DELETED", "2026-11-23", "2026-11-23", T(27, 10)),  # void
+           mark(PAS, "PAYMENT", "2026-11-24", "2026-11-25", T(28, 1)),           # midnight crossing
+           mark(CYP, "ITEM_CHANGE", "2026-11-21", None, T(28, 2)),              # late line items
+           mark(MC, "PAYMENT", "2026-11-27", "2026-11-28", T(28, 3))])          # in the regular window
+w.cs.days = {"2026-11-22": day_with(timing(MC)), "2026-11-19": day_with(timing(MC, "-3.10%")),
+             "2026-11-24": day_with(timing(PAS, "+1.10%")),
+             "2026-11-25": day_with(timing(PAS, "-1.10%"), mismatch(SHEP))}
 st = Store(":memory:")
-res = w.run(st)
-r22, r19 = hist(res, MC, "2026-11-22"), hist(res, MC, "2026-11-19")
-check("11-22 re-evaluated with the SAME verdict: FAIL WARNING payment_timing (not accepted)",
-      len(r22) == 1 and r22[0].state == FAIL and r22[0].severity == WARNING
-      and r22[0].category == "payment_timing", r22)
-check("11-19 (the payment date mirror) is re-evaluated too",
-      len(r19) == 1 and r19[0].state == FAIL and r19[0].category == "payment_timing")
-ev = r22[0].evidence
-check("evidence records why: activity type, both business dates, count, time",
-      ev["historical_recheck"]["triggers"][0] == {
-          "activity": "PAYMENT", "order_business_date": "2026-11-22",
-          "payment_business_date": "2026-11-19", "count": 1,
-          "last_activity_at": T(28, 9).isoformat()}, ev)
-check("accounting review flagged on a failing historical day", ev["accounting_review_required"] is True)
-check("only the triggered store is evaluated for that date (no all-store sweep)",
-      {r.store_id for r in hist(res)} == {MC})
-check("a historical failure opens an incident (new)",
-      st.active_incident(dedup_key("revel", "sales_reconciliation", MC, "2026-11-22")) is not None)
-outc = {(d["date"], o["store_id"]): o for d in w.status[1]["rechecked"] for o in d["stores"]}
-check("durable status marks the failing historical day as a NEW incident",
-      outc[("2026-11-22", MC)]["incident"] == "new", outc)
-o = outc[("2026-11-22", MC)]
-check("durable status fields present",
-      o["state"] == FAIL and o["triggers"] == ["PAYMENT"] and o["accounting_review_required"] is True
-      and o["trigger_dates"] == ["2026-11-19", "2026-11-22"] and "checked_at" in w.status[1]["rechecked"][0])
+res = w.run(st, cfg=BIG)
+got = {(r.store_id, r.business_date) for r in hist(res)}
+check("prepaid: order date AND payment date", {(MC, "2026-11-22"), (MC, "2026-11-19")} <= got, got)
+check("refund: the old ticket's day AND the refund day", {(SHEP, "2026-11-09"), (SHEP, "2026-11-25")} <= got)
+check("void: its day", (KATY, "2026-11-23") in got)
+check("late line items: the order's day", (CYP, "2026-11-21") in got)
+check("in-window cross-day change: left to the regular pass (no double evaluation)",
+      not any(d in REGULAR_DATES for _, d in got))
+check("only stores the evidence names are judged for a date (no all-store sweep)",
+      {e for e, d in got if d == "2026-11-25"} == {SHEP, PAS}, got)
+pas = {r.business_date: r.difference for r in hist(res, PAS)}
+check("midnight crossing: each side keeps its own verdict and difference (not netted)",
+      pas == {"2026-11-24": "+1.10%", "2026-11-25": "-1.10%"}, pas)
+r22 = hist(res, MC, "2026-11-22")[0]
+check("prepaid stays FAIL WARNING payment_timing -- never auto-accepted",
+      r22.state == FAIL and r22.severity == WARNING and r22.category == "payment_timing")
+check("trigger evidence: type, both business dates, count, time",
+      r22.evidence["historical_recheck"]["triggers"] == [{
+          "activity": "PAYMENT", "order_business_date": "2026-11-22", "payment_business_date": "2026-11-19",
+          "count": 1, "last_changed_at": T(28, 9).isoformat()}], r22.evidence)
+check("accounting review flagged on a failing day, not on a passing one",
+      r22.evidence["accounting_review_required"] is True
+      and hist(res, KATY)[0].evidence["accounting_review_required"] is False)
+o = {(d["date"], x["store_id"]): x for d in w.status[1]["rechecked"] for x in d["stores"]}
+check("durable status: store, date, result, NEW incident, review flag, triggers",
+      o[("2026-11-22", MC)]["incident"] == "new" and o[("2026-11-22", MC)]["state"] == FAIL
+      and o[("2026-11-22", MC)]["triggers"] == ["PAYMENT"]
+      and o[("2026-11-22", MC)]["trigger_dates"] == ["2026-11-19", "2026-11-22"]
+      and o[("2026-11-23", KATY)]["incident"] == "none", o)
+check("no network roll-up for historical days",
+      not [r for r in res if r.check == "network_reconciliation" and r.business_date < "2026-11-26"])
 
-print("2. prepaid: Missouri City paid 11-21 for an 11-25 order")
-s = sel([act(MC, "PAYMENT", "2026-11-25", "2026-11-21", T(28, 9))])
-check("11-25 (just outside the regular window) and 11-21 selected",
-      picked(s) == {(MC, "2026-11-25"), (MC, "2026-11-21")}, picked(s))
+print("21. unexplained financial mismatch remains failing")
+s25 = hist(res, SHEP, "2026-11-25")[0]
+check("refund-driven unexplained difference -> FAIL HIGH reconciliation_mismatch (not accepted)",
+      s25.state == FAIL and s25.severity == HIGH and s25.category == "reconciliation_mismatch")
+check("...and it opened an incident",
+      st.active_incident(dedup_key("revel", "sales_reconciliation", SHEP, "2026-11-25")) is not None)
 
-print("3. Missouri City 11-27/28 cross-day ticket (regular window)")
-s = sel([act(MC, "PAYMENT", "2026-11-27", "2026-11-28", T(28, 1))])
-check("both dates already in the regular pass -> nothing historical (no double evaluation)",
-      picked(s) == set(), picked(s))
-
-print("4. Shepherd: 11-25 refunds against earlier tickets")
-a4 = [act(SHEP, "REFUND", "2026-11-09", "2026-11-25", T(27, 20), n=3),
-      act(SHEP, "REFUND", "2026-11-18", "2026-11-25", T(27, 21), n=8),
-      act(SHEP, "REFUND", "2026-11-19", "2026-11-25", T(27, 22), n=15)]
-s = sel(a4)
-check("every refunded ticket's day AND the refund day are selected",
-      picked(s) == {(SHEP, d) for d in ("2026-11-09", "2026-11-18", "2026-11-19", "2026-11-25")}, picked(s))
-w = World(a4)
-w.cs.days = {d: [mismatch(SHEP)] + [bd(x) for x in ALL_OK - {SHEP}]
-             for d in ("2026-11-09", "2026-11-18", "2026-11-19", "2026-11-25")}
-st = Store(":memory:")
-res = w.run(st)
-hs = hist(res, SHEP)
-check("refund-affected days fail HIGH reconciliation_mismatch -- refunds are NOT auto-accepted",
-      len(hs) == 4 and all(r.state == FAIL and r.severity == HIGH
-                           and r.category == "reconciliation_mismatch" for r in hs), hs)
-check("refund trigger recorded on each", all(r.evidence["historical_recheck"]["triggers"][0]["activity"] == "REFUND"
-                                             for r in hs))
-check("no network roll-up is raised for historical days",
-      not [r for r in res if r.check == "network_reconciliation"
-           and r.business_date in ("2026-11-09", "2026-11-18", "2026-11-19", "2026-11-25")])
-
-print("5. Pasadena midnight payment")
-s = sel([act(PAS, "PAYMENT", "2026-11-27", "2026-11-28", T(28, 0))])
-check("11-27/28 crossing is the regular pass's job", picked(s) == set())
-s = sel([act(PAS, "PAYMENT", "2026-11-24", "2026-11-25", T(28, 9))])
-check("an older midnight crossing selects both sides", picked(s) == {(PAS, "2026-11-24"), (PAS, "2026-11-25")})
-w = World([act(PAS, "PAYMENT", "2026-11-24", "2026-11-25", T(28, 9))])
-w.cs.days = {"2026-11-24": [timing(PAS, "+1.10%")] + [bd(x) for x in ALL_OK - {PAS}],
-             "2026-11-25": [timing(PAS, "-1.10%")] + [bd(x) for x in ALL_OK - {PAS}]}
-res = w.run(Store(":memory:"))
-check("not netted across the two days: each side keeps its own verdict and difference",
-      {(r.business_date, r.difference) for r in hist(res, PAS)}
-      == {("2026-11-24", "+1.10%"), ("2026-11-25", "-1.10%")})
-
-print("6. Katy 11-23 payment refunded 11-24")
-a6 = [act(KATY, "PAYMENT", "2026-11-23", "2026-11-23", T(24, 10)),
-      act(KATY, "REFUND", "2026-11-23", "2026-11-24", T(27, 10)),
-      act(KATY, "PAYMENT_DELETED", "2026-11-23", "2026-11-23", T(27, 10))]
-s = sel(a6)
-check("the sale day and the refund day are both selected",
-      picked(s) == {(KATY, "2026-11-23"), (KATY, "2026-11-24")}, picked(s))
-trig = s["selected"]["2026-11-23"][KATY]
-check("void (deleted payment) and refund are distinct trigger types",
-      {t["activity"] for t in trig} == {"PAYMENT", "REFUND", "PAYMENT_DELETED"})
-
-print("7. Cypress prepaid for an 11-27 order")
-s = sel([act(CYP, "PAYMENT", "2026-11-27", "2026-11-24", T(26, 15))])
-check("only the older payment day is historical; 11-27 stays in the regular pass",
-      picked(s) == {(CYP, "2026-11-24")}, picked(s))
-
-print("8. payment timestamp moving backward")
-key = (MC, "2026-11-20")
-back = act(MC, "PAYMENT", "2026-11-20", "2026-11-20", T(27, 8), arrived=T(29, 4))
-s = sel([back], last_checked={key: T(28, 12)})
-check("source time older than the last check but SYNCED after it -> selected", key in picked(s))
-s = sel([act(MC, "PAYMENT", "2026-11-20", "2026-11-20", T(27, 8), arrived=T(27, 9))],
-        last_checked={key: T(28, 12)})
-check("already evaluated after it arrived -> not selected", key not in picked(s))
-
-print("9. duplicate payment updates")
-dup = [act(MC, "PAYMENT", "2026-11-21", "2026-11-21", T(28, 9), n=7),
-       act(MC, "PAYMENT", "2026-11-21", "2026-11-21", T(28, 10), n=3),
-       act(SHEP, "PAYMENT", "2026-11-21", "2026-11-21", T(28, 11))]
-w = World(dup)
-res = w.run(Store(":memory:"))
-check("one breakdown per date, however many updates", w.cs.calls.count(("2026-11-21", "2026-11-22")) == 1,
-      w.cs.calls)
-check("one result per store-day", sorted(r.store_id for r in hist(res, d="2026-11-21")) == [MC, SHEP])
-
-print("10. missing / incomplete payment-source evidence")
-import psycopg2  # noqa: E402
-w = World(activity_error=psycopg2.errors.UndefinedTable("relation does not exist"))
-st = Store(":memory:")
-res = w.run(st)
-selr = net(res, "selection")
-check("discovery query fails -> selection FAIL (WARNING), fail closed",
-      selr.state == FAIL and selr.severity == WARNING and selr.category == "historical_selection_unavailable")
-check("no historical day is judged from an incomplete selection", hist(res) == [])
-check("only the error class is recorded (no message, no SQL)",
-      w.status[1]["selection"] == {"available": False, "error_class": "UndefinedTable"})
-check("regular reconciliation is unaffected",
-      len([r for r in res if r.check == "sales_reconciliation"]) == len(STORES) * 3)
-check("sync failure is distinguished from reconciliation failure (own check + category)",
-      selr.check == "historical_recheck" and selr.check != "sales_reconciliation")
-w2 = World([act(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))])
-w2.activity_error = None
-res = w2.run(st)
-check("selection recovers -> the selection incident resolves on evidence",
-      net(res, "selection").state == OK
-      and st.active_incident(dedup_key("revel", "historical_recheck", None, None, "selection")) is None)
-# store sync unhealthy: not judged, recorded
-sync = [r for r in World().sync if r["establishment_id"] != MC] + [
-    {"establishment_id": MC, "resource": "orders_v2", "status": "success", "last_success_at": NOW - timedelta(hours=2)},
-    {"establishment_id": MC, "resource": "payments_v2", "status": "error", "last_success_at": NOW - timedelta(hours=40)}]
-w = World([act(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))], sync=sync)
-res = w.run(Store(":memory:"))
-check("store whose payment sync is failing/stale is NOT re-judged", hist(res, MC) == [])
-check("...and the skip is recorded with the store and date",
-      {"store_id": MC, "date": "2026-11-15"} in w.status[1]["skipped_sync"], w.status)
-s = sel([act(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))], sync_ok=None)
-check("unknown sync health -> nothing judged", s["selected"] == {} and len(s["skipped_sync"]) == 2)
-s = sel([act(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))], last_checked={(MC, "2026-11-15"): T(28, 8)},
-        sync_ok=set())
-check("a skipped store-day stays pending (retried once the sync is healthy)",
-      sel([act(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))],
-          last_checked={(MC, "2026-11-15"): T(28, 8)})["selected"] != {})
-
-print("11. legitimately reconciled historical day")
-w = World([act(KATY, "PAYMENT", "2026-11-12", "2026-11-12", T(28, 9))])
-st = Store(":memory:")
-res = w.run(st)
-rk = hist(res, KATY, "2026-11-12")
-check("PASS from chat_sql -> OK, no incident, no review flag",
-      len(rk) == 1 and rk[0].state == OK and rk[0].evidence["accounting_review_required"] is False
-      and st.active_incident(rk[0].key) is None)
-
-print("12. older day outside the configured limit")
-s = sel([act(MC, "REFUND", "2026-10-20", "2026-11-25", T(28, 9))])
-check("order day older than historical_max_age_days is not selected; the refund day is",
-      picked(s) == {(MC, "2026-11-25")}, picked(s))
-w = World([act(MC, "REFUND", "2026-10-20", "2026-11-25", T(28, 9))])
-w.run(Store(":memory:"))
-p = w.last_activity_params
-check("query is bounded: activity window and date range passed as parameters",
-      p["since"] == NOW - timedelta(hours=72) and p["oldest"] == OLDEST and p["newest"] == NEWEST, p)
-check("future/today never selected",
-      sel([act(MC, "PAYMENT", "2026-11-29", "2026-11-29", T(29, 9))], regular=set()) ["selected"] == {})
-
-print("13. repeat runs without duplicate incidents")
-a13 = [act(SHEP, "REFUND", "2026-11-18", "2026-11-25", T(27, 21), n=8)]
-w = World(a13)
-w.cs.days = {d: [mismatch(SHEP)] + [bd(x) for x in ALL_OK - {SHEP}] for d in ("2026-11-18", "2026-11-25")}
-st = Store(":memory:")
-w.run(st)
-n1 = len(st.db.execute("SELECT * FROM incidents").fetchall())
-calls1 = len(w.cs.calls)
+print("15. repeated monitoring runs without duplicate work")
+n_inc, n_calls = len(incidents(st)), len(hcalls(w))
+passing = ("2026-11-23", "2026-11-21", "2026-11-09")
 for h in (13, 14, 15):
-    w.run(st, now=ct(2026, 11, 29, h, 0))
-n2 = len(st.db.execute("SELECT * FROM incidents").fetchall())
-check("same evidence on later runs -> no recheck, no new incident", n1 == n2 and n1 >= 2, (n1, n2))
-check("once open, the failing day is re-checked by the EXISTING open-incident rule, once per run",
-      [c for c in w.cs.calls[calls1:] if c[0] == "2026-11-18"] == [("2026-11-18", "2026-11-19")] * 3,
-      w.cs.calls[calls1:])
-w.activity = a13 + [act(SHEP, "REFUND", "2026-11-18", "2026-11-28", ct(2026, 11, 29, 15, 30))]
-res = w.run(st, now=ct(2026, 11, 29, 16, 0))
-check("NEW evidence on an open-incident day -> no historical duplicate, still one incident",
-      hist(res, SHEP, "2026-11-18") == []
-      and len(st.db.execute("SELECT * FROM incidents WHERE business_date='2026-11-18'").fetchall()) == 1)
-# a reconciled historical day is evaluated once per piece of evidence, not every run
-w = World([act(KATY, "PAYMENT", "2026-11-12", "2026-11-12", T(28, 9))])
-st = Store(":memory:")
-w.run(st)
-for h in (13, 14, 15):
-    w.run(st, now=ct(2026, 11, 29, h, 0))
-check("passing historical day: one breakdown for one piece of evidence across 4 runs",
-      w.cs.calls.count(("2026-11-12", "2026-11-13")) == 1, w.cs.calls)
-w.activity.append(act(KATY, "REFUND", "2026-11-12", "2026-11-28", ct(2026, 11, 29, 15, 10)))
-w.run(st, now=ct(2026, 11, 29, 16, 0))
-check("new evidence later -> evaluated exactly once more", w.cs.calls.count(("2026-11-12", "2026-11-13")) == 2)
+    res = w.run(st, now=ct(2026, 11, 29, h), cfg=BIG)
+    check(f"run at {h}:00 -- no historical result", hist(res) == [])
+again = hcalls(w)[n_calls:]
+check("passing historical days are not re-computed on later runs",
+      not [c for c in again if c[0] in ("2026-11-23", "2026-11-21")], again)
+check("failing historical days are now open-incident days: re-checked by the EXISTING rule only",
+      {c[0] for c in again} <= {"2026-11-22", "2026-11-19", "2026-11-24", "2026-11-25", "2026-11-09"}, again)
+check("no duplicate incidents", len(incidents(st)) == n_inc, (len(incidents(st)), n_inc))
+w.marks.append(mark(KATY, "REFUND", "2026-11-23", "2026-11-29", ct(2026, 11, 29, 15, 30)))
+res = w.run(st, now=ct(2026, 11, 29, 16), cfg=BIG)
+check("NEW evidence on an evaluated passing day -> evaluated exactly once more",
+      [r.business_date for r in hist(res)] == ["2026-11-23"])
+res = w.run(st, now=ct(2026, 11, 29, 17), cfg=BIG)
+check("...and not again", hist(res) == [])
 
-print("14. failure followed by retry")
-a14 = [act(MC, "PAYMENT", "2026-11-19", "2026-11-19", T(28, 9)),
-       act(SHEP, "REFUND", "2026-11-18", "2026-11-18", T(28, 9))]
-w = World(a14)
+print("12. four-date limit with more than four pending dates")
+many = [mark(MC, "REFUND", f"2026-11-{d:02d}", "2026-11-25", ct(2026, 11, 29, 0) + timedelta(minutes=d))
+        for d in range(1, 21)]
+w = World(many)
+st = Store(":memory:")
+res = w.run(st)
+check("at most 4 historical dates per run", len(hcalls(w)) == 4, hcalls(w))
+check("FIFO: the dates whose evidence has waited longest go first",
+      sorted(c[0] for c in hcalls(w)) == ["2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04"], hcalls(w))
+bl = net(res, "backlog")
+check("young backlog -> PENDING (queued), not an incident", bl.state == PENDING and "17 date(s)" in bl.title,
+      bl.title)
+
+print("13. pending dates survive -- there is no discovery window to fall out of")
+runs, t = 1, NOW
+while w.status[1]["backlog_dates"] and runs < 12:
+    t += timedelta(days=1)          # one run a DAY: the evidence becomes days old
+    w.sync = World.healthy_sync(t)
+    w.run(st, now=t)
+    runs += 1
+check("all 21 dates evaluated eventually although their evidence is days old",
+      not w.status[1]["backlog_dates"] and runs <= 6
+      and {f"2026-11-{d:02d}" for d in range(1, 21)} | {"2026-11-25"} <= {c[0] for c in w.cs.calls},
+      (runs, sorted({c[0] for c in w.cs.calls})))
+check("no expiry while inside historical_max_age_days", net(w.run(st, now=t), "expired").state == OK)
+w = World(many, sync=World.healthy_sync(ct(2026, 11, 30, 12)))
+res = w.run(Store(":memory:"), now=ct(2026, 11, 30, 12), cfg=make_cfg(historical_max_dates_per_run=1))
+check("backlog whose evidence waited > 24 h -> FAIL WARNING (visible; nothing skipped)",
+      net(res, "backlog").state == FAIL and net(res, "backlog").severity == WARNING)
+
+print("   EXPIRED: a pending day passing the age limit is recorded and raised, never dropped")
+w = World([mark(KATY, "REFUND", "2026-10-26", "2026-11-25", T(28, 9))])
+st = Store(":memory:")
+w.sync = [x for x in World.healthy_sync() if x["establishment_id"] != KATY]   # KATY cannot be judged
+w.run(st)
+w.sync = World.healthy_sync(ct(2026, 12, 2, 12))
+res = w.run(st, now=ct(2026, 12, 2, 12))       # 10-26 is now older than 35 days
+ex = net(res, "expired")
+check("aged-out pending day -> FAIL WARNING historical_recheck_expired naming store and date",
+      ex.state == FAIL and ex.category == "historical_recheck_expired" and "Store Katy 2026-10-26" in ex.actual,
+      ex.actual if ex else None)
+check("...recorded durably as EXPIRED", st.db.execute(
+    "SELECT status FROM revel_historical_evidence WHERE store_id=? AND business_date='2026-10-26'",
+    (KATY,)).fetchone()[0] == "EXPIRED")
+res = w.run(st, now=ct(2026, 12, 2, 13))
+check("still raised on the next run (no flapping)", net(res, "expired").state == FAIL)
+w.sync = World.healthy_sync(ct(2026, 12, 10, 13))
+res = w.run(st, now=ct(2026, 12, 10, 13))
+check("clears after historical_expired_tail_days", net(res, "expired").state == OK)
+check("aging: evidence older than the expiry tail is pruned from the monitor store",
+      st.db.execute("SELECT count(*) FROM revel_historical_evidence WHERE business_date < '2026-10-28'")
+      .fetchone()[0] == 0)
+
+print("14. a failed historical recheck retried successfully")
+w = World([mark(MC, "PAYMENT", "2026-11-19", "2026-11-19", T(28, 9)),
+           mark(SHEP, "REFUND", "2026-11-18", "2026-11-18", T(28, 9))])
 w.cs.fail_on = {"2026-11-19"}
 st = Store(":memory:")
 res = w.run(st)
 rc = net(res, "rechecks")
-check("a failed date -> rechecks FAIL WARNING naming the date and error class only",
-      rc.state == FAIL and rc.severity == WARNING and "2026-11-19 (RuntimeError)" in rc.actual
-      and "synthetic" not in rc.actual, rc.actual)
+check("failed date -> rechecks FAIL WARNING with date + error class only (no message text)",
+      rc.state == FAIL and rc.actual == "2026-11-19 (RuntimeError)", rc.actual)
 check("the other date still completes", len(hist(res, SHEP, "2026-11-18")) == 1)
-check("nothing is recorded for the failed date (stays pending)",
-      st.db.execute("SELECT 1 FROM latest_results WHERE dedup_key=?",
-                    (dedup_key("revel", "sales_reconciliation", MC, "2026-11-19"),)).fetchone() is None)
+check("no evidence snapshot for the failed store-day (stays pending)", st.db.execute(
+    "SELECT 1 FROM revel_historical_evidence WHERE store_id=? AND business_date='2026-11-19'", (MC,)).fetchone() is None)
 w.cs.fail_on = set()
-res = w.run(st, now=ct(2026, 11, 29, 13, 0))
-check("next run retries exactly the failed date", ("2026-11-19", "2026-11-20") in w.cs.calls
-      and len(hist(res, MC, "2026-11-19")) == 1 and hist(res, SHEP) == [])
-check("the recheck-failure incident resolves after the successful retry",
+w.cs.calls.clear()
+res = w.run(st, now=ct(2026, 11, 29, 13))
+check("next run retries exactly the failed date", hcalls(w) == [("2026-11-19", "2026-11-20")]
+      and len(hist(res, MC, "2026-11-19")) == 1, hcalls(w))
+check("the recheck-failure incident resolves after the retry",
       net(res, "rechecks").state == OK
       and st.active_incident(dedup_key("revel", "historical_recheck", None, None, "rechecks")) is None)
 
-print("15. existing incident preservation")
+print("   crash: buffered evidence is discarded with the check's results")
+w = World([mark(MC, "PAYMENT", "2026-11-19", "2026-11-19", T(28, 9))])
+st = Store(":memory:")
+w.run(st, crash=True)
+w.cs.calls.clear()
+w.run(st, now=ct(2026, 11, 29, 13))
+check("a crashed run leaves the date pending -> evaluated by the next run", ("2026-11-19", "2026-11-20") in w.cs.calls)
+eng_src = open(os.path.join(ROOT, "monitoring", "engine.py")).read()
+check("engine applies store_writes inside the results transaction and clears them on crash",
+      eng_src.count("ctx.store_writes.clear()") >= 3 and "for write in ctx.store_writes" in eng_src)
+
+print("   evidence is read BEFORE evaluation: a change committed mid-run stays pending")
+w = World([mark(MC, "PAYMENT", "2026-11-19", "2026-11-19", T(28, 9))])
+st = Store(":memory:")
+
+
+def late_commit(day):
+    if day == "2026-11-19" and len(w.marks) == 1:     # committed while the breakdown runs,
+        w.marks[0] = {**w.marks[0], "change_count": 2}  # with a timestamp NOT newer than before
+
+
+w.on_breakdown = late_commit
+w.run(st)
+w.on_breakdown = None
+w.cs.calls.clear()
+res = w.run(st, now=ct(2026, 11, 29, 13))
+check("the mid-run change triggers one more evaluation (even without a newer timestamp)",
+      [r.business_date for r in hist(res)] == ["2026-11-19"])
+
+print("17. source synchronization failure")
+sync = [x for x in World.healthy_sync() if x["establishment_id"] != MC] + [
+    {"establishment_id": MC, "resource": "orders_v2", "status": "success", "last_success_at": NOW - timedelta(hours=2)},
+    {"establishment_id": MC, "resource": "payments_v2", "status": "error", "last_success_at": NOW - timedelta(hours=40)}]
+w = World([mark(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))], sync=sync)
+st = Store(":memory:")
+res = w.run(st)
+check("store with a failing payment sync is NOT judged", hist(res, MC) == [] and hcalls(w) == [])
+check("the skip is recorded with store and date (sync failure != reconciliation failure)",
+      {"store_id": MC, "date": "2026-11-15"} in w.status[1]["skipped_sync"])
+w.sync = World.healthy_sync(ct(2026, 11, 29, 14))
+res = w.run(st, now=ct(2026, 11, 29, 14))
+check("once the sync is healthy the same store-day is evaluated", len(hist(res, MC, "2026-11-15")) == 1)
+w = World([mark(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))], sync=[])
+res = w.run(Store(":memory:"))
+check("unknown sync health -> nothing judged", hist(res) == [])
+
+print("18. monitoring view unavailable / tracking incomplete -> fail closed")
+import psycopg2  # noqa: E402
+w = World([mark(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))])
+w.activity_error = psycopg2.errors.UndefinedTable("relation v_monitor_revel_financial_activity does not exist")
+st = Store(":memory:")
+res = w.run(st)
+sr = net(res, "selection")
+check("journal unreadable -> selection FAIL WARNING; no older day judged",
+      sr.state == FAIL and sr.severity == WARNING and sr.category == "historical_selection_unavailable"
+      and hist(res) == [])
+check("only the error class is recorded", w.status[1]["selection"] == {"available": False,
+                                                                       "error_class": "UndefinedTable"})
+has_tbl = st.db.execute("SELECT count(*) FROM sqlite_master WHERE name='revel_historical_evidence'").fetchone()[0]
+check("no evidence snapshot written while the journal is unreadable",
+      not has_tbl or st.db.execute("SELECT count(*) FROM revel_historical_evidence").fetchone()[0] == 0)
+check("regular reconciliation unaffected", len([r for r in res if r.check == "sales_reconciliation"]) == 15)
+w.activity_error = None
+res = w.run(st, now=ct(2026, 11, 29, 13))
+check("journal readable again -> selection resolves, the pending day is evaluated",
+      net(res, "selection").state == OK and len(hist(res, MC, "2026-11-15")) == 1)
+w = World([mark(MC, "REFUND", "2026-11-15", "2026-11-25", T(28, 9))])
+w.tracking = {**TRACK_OK, "triggers_enabled": 6}
+res = w.run(Store(":memory:"))
+sr = net(res, "selection")
+check("a disabled/missing change trigger -> selection FAIL historical_tracking_incomplete",
+      sr.state == FAIL and sr.category == "historical_tracking_incomplete" and "6 of 9" in sr.actual, sr.actual)
+check("...known evidence is still processed (more checking, never less)",
+      len(hist(res, MC, "2026-11-15")) == 1 and len(hist(res, MC, "2026-11-25")) == 1)
+w.tracking = {**TRACK_OK, "mark_errors_7d": 2, "last_mark_error_at": T(28, 3)}
+res = w.run(Store(":memory:"))
+check("mark failures in 7 days -> selection FAIL (journal may be missing changes)",
+      net(res, "selection").state == FAIL and "2 change mark failure" in net(res, "selection").actual)
+
+print("20. existing incident preservation")
 st = Store(":memory:")
 w = World()
-w.cs.days = {"2026-11-22": [timing(MC)] + [bd(x) for x in ALL_OK - {MC}]}
-w.run(st, now=ct(2026, 11, 23, 12, 0), cfg=make_cfg(lookback_days=1))
+w.cs.days = {"2026-11-22": day_with(timing(MC))}
+w.sync = World.healthy_sync(ct(2026, 11, 23, 12))
+w.run(st, now=ct(2026, 11, 23, 12), cfg=make_cfg(lookback_days=1))
 inc = st.active_incident(dedup_key("revel", "sales_reconciliation", MC, "2026-11-22"))
 check("setup: existing MC 11-22 incident open", inc is not None)
 before = dict(inc)
-w.activity = [act(MC, "PAYMENT", "2026-11-22", "2026-11-19", T(28, 9))]
-w.cs.days["2026-11-19"] = [timing(MC, "-3.10%")] + [bd(x) for x in ALL_OK - {MC}]
+w.marks = [mark(MC, "PAYMENT", "2026-11-22", "2026-11-19", T(28, 9))]
+w.cs.days["2026-11-19"] = day_with(timing(MC, "-3.10%"))
+w.sync = World.healthy_sync()
 w.cs.calls.clear()
 res = w.run(st)
-check("open-incident day stays with the regular re-check (not duplicated by the historical pass)",
-      hist(res, MC, "2026-11-22") == [] and w.cs.calls.count(("2026-11-22", "2026-11-23")) == 1)
 after = st.active_incident(dedup_key("revel", "sales_reconciliation", MC, "2026-11-22"))
-check("existing incident preserved: same id, still open, evidence untouched",
+check("open-incident day stays on the established path (one breakdown, no historical copy)",
+      hist(res, MC, "2026-11-22") == [] and w.cs.calls.count(("2026-11-22", "2026-11-23")) == 1)
+check("existing incident: same id, still open, evidence and first detection untouched",
       after is not None and after["id"] == before["id"] and after["evidence"] == before["evidence"]
-      and after["opened_at" if "opened_at" in after.keys() else "first_detected_at"]
-      == before["opened_at" if "opened_at" in before.keys() else "first_detected_at"])
-check("the mirror day 11-19 opens its OWN incident", st.active_incident(
-      dedup_key("revel", "sales_reconciliation", MC, "2026-11-19")) is not None)
-# an incident on a day NOT re-evaluated is never touched
+      and after["first_detected_at"] == before["first_detected_at"])
+check("the mirror day opens its OWN incident", st.active_incident(
+    dedup_key("revel", "sales_reconciliation", MC, "2026-11-19")) is not None)
 st2 = Store(":memory:")
 w = World()
-w.cs.days = {"2026-11-10": [mismatch(KATY)] + [bd(x) for x in ALL_OK - {KATY}]}
-w.run(st2, now=ct(2026, 11, 11, 12, 0), cfg=make_cfg(lookback_days=1))
+w.cs.days = {"2026-11-10": day_with(mismatch(KATY))}
+w.sync = World.healthy_sync(ct(2026, 11, 11, 12))
+w.run(st2, now=ct(2026, 11, 11, 12), cfg=make_cfg(lookback_days=1))
 old = st2.active_incident(dedup_key("revel", "sales_reconciliation", KATY, "2026-11-10"))
-w.run(st2, cfg=make_cfg(recheck_open_max_days=10))   # 11-10 beyond both horizons now
-check("an incident beyond every horizon is never auto-resolved",
-      old is not None and st2.active_incident(dedup_key("revel", "sales_reconciliation", KATY,
-                                                        "2026-11-10"))["id"] == old["id"])
-# historical OK never resolves anything it did not evaluate
-check("historical OK touches only its own key (resolve needs the same store-day key)",
-      all(r.key.startswith("revel:sales_reconciliation:") for r in hist(res)))
+w.sync = World.healthy_sync()
+res = w.run(st2, cfg=make_cfg(recheck_open_max_days=10))   # 11-10 beyond the open-incident horizon
+check("without new evidence an aged-out open incident is never touched",
+      old is not None and hist(res) == [] and st2.active_incident(
+          dedup_key("revel", "sales_reconciliation", KATY, "2026-11-10"))["id"] == old["id"])
+w.marks = [mark(KATY, "PAYMENT", "2026-11-10", "2026-11-10", T(28, 9))]
+w.cs.days["2026-11-10"] = day_with()          # the day now passes in chat_sql
+res = w.run(st2, now=ct(2026, 11, 29, 13), cfg=make_cfg(recheck_open_max_days=10))
+check("with new evidence it is re-judged by the SAME verdict; it resolves only because its own "
+      "store-day now PASSES (existing evidence rule), never by assumption",
+      [r.state for r in hist(res, KATY, "2026-11-10")] == [OK]
+      and st2.active_incident(dedup_key("revel", "sales_reconciliation", KATY, "2026-11-10")) is None)
+rev = open(os.path.join(ROOT, "monitoring", "checks", "revel.py")).read()
+hist_src = rev[rev.index("# ── historical rechecks"):rev.index("def days_to_check(")]
+check("the historical code never resolves, acknowledges or edits incidents itself",
+      not re.search(r"\.resolve\(|acknowledge|update_incident|UPDATE incidents", hist_src))
 
-print("bounded processing and backlog")
-many = [act(MC, "REFUND", f"2026-11-{d:02d}", "2026-11-25", ct(2026, 11, 29, d % 12)) for d in range(1, 21)]
-s = sel(many, max_dates=4)
-check("at most max_dates_per_run dates selected; the rest is backlog",
-      len(s["selected"]) == 4 and len(s["backlog"]) == 17, (len(s["selected"]), len(s["backlog"])))
-check("most recent activity first", sorted(s["selected"]) ==
-      sorted(sorted({f"2026-11-{d:02d}" for d in range(1, 21)} | {"2026-11-25"},
-                    key=lambda d: (max(t["last_activity_at"] for ts in {**s["selected"], **s["backlog"]}[d].values()
-                                       for t in ts), d), reverse=True)[:4]))
-w = World(many)
-st = Store(":memory:")
-res = w.run(st)
-bl = net(res, "backlog")
-check("young backlog -> PENDING (queued), not an incident", bl.state == PENDING and "queued" in bl.title, bl.title)
-hcalls = [c for c in w.cs.calls if c[0] not in ("2026-11-26", "2026-11-27", "2026-11-28")]
-check("one run evaluates at most 4 historical dates", len(hcalls) == 4, hcalls)
-runs = 1
-while w.status[1]["backlog_dates"] and runs < 10:
-    w.run(st, now=NOW + timedelta(hours=runs))
-    runs += 1
-check("the backlog drains across hourly runs (21 dates / 4 = 6 runs)", runs == 6 and not w.status[1]["backlog_dates"],
-      runs)
-old_backlog = [act(MC, "REFUND", f"2026-11-{d:02d}", "2026-11-25", T(27, 8)) for d in range(1, 11)]
-w = World(old_backlog)
-res = w.run(Store(":memory:"), cfg=make_cfg(historical_max_dates_per_run=1))
-bl = net(res, "backlog")
-check("backlog older than historical_backlog_warn_hours -> FAIL WARNING (visible, nothing skipped)",
-      bl.state == FAIL and bl.severity == WARNING and bl.category == "historical_recheck_backlog", bl)
-w = World(many)
-cs_before = len(w.cs.calls)
-res = w.run(Store(":memory:"), now=ct(2026, 11, 29, 9, 0))
-check("inside the daily ingestion window: deferred, no historical result, no breakdown",
-      [r for r in res if r.check == "historical_recheck"] == [] and hist(res) == []
-      and w.status[1]["deferred"])
-res = w.run(Store(":memory:"), cfg=make_cfg(historical_recheck_enabled=False))
-check("disabled by config -> exactly the old behaviour",
-      [r for r in res if r.check == "historical_recheck"] == [] and hist(res) == [])
-w = World([act(MC, "PAYMENT", "2026-11-15", "2026-11-15", T(28, 9))])
-res = w.run(Store(":memory:"), cfg=make_cfg(accepted_stores={str(MC): "test exclusion"}))
-check("accepted (excluded) stores are not re-judged", hist(res, MC) == [])
-
-print("16. AI Chat / MCP trust and accounting rules unchanged")
+print("22. accounting ±0.5% threshold unchanged / 23. AI Chat / MCP unchanged")
 d = mcfg.DEFAULTS["revel"]
-check("historical defaults are bounded",
-      d["historical_activity_window_hours"] == 72 and d["historical_max_age_days"] == 35
-      and d["historical_max_dates_per_run"] == 4 and d["historical_backlog_warn_hours"] == 24)
+check("bounded defaults: 35 days, 4 dates, 24 h backlog warning, 7-day expiry tail",
+      (d["historical_max_age_days"], d["historical_max_dates_per_run"], d["historical_backlog_warn_hours"],
+       d["historical_expired_tail_days"]) == (35, 4, 24, 7))
 check("payment_timing severity default unchanged (WARNING)", d["payment_timing_severity"] == WARNING)
-chat_src = open(os.path.join(ROOT, "chat_sql.py")).read()
-check("chat_sql tolerance is still ±0.5%", "RECON_TOLERANCE_PCT = 0.5" in chat_src)
-w = World([act(MC, "PAYMENT", "2026-11-15", "2026-11-15", T(28, 9))])
-w.cs.days = {"2026-11-15": [timing(MC, "+0.60%")] + [bd(x) for x in ALL_OK - {MC}]}
-res = w.run(Store(":memory:"))
-r = hist(res, MC, "2026-11-15")[0]
-check("historical verdict uses chat_sql's tolerance text (±0.5%)", r.expected == "orders vs payments within ±0.5%")
-# public evidence carries no ids, amounts, tenders or users
-allowed = {"activity", "order_business_date", "payment_business_date", "count", "last_activity_at"}
-check("trigger evidence has only dates, type, count, time",
-      all(set(t) == allowed for t in r.evidence["historical_recheck"]["triggers"]))
-dump = json.dumps(w.status[1], default=str)
-check("durable status has no order/payment ids or amounts",
-      not any(k in dump for k in ("order_id", "payment_id", "amount", "tender", "user", "customer")))
-view = open(os.path.join(ROOT, "migrations", "68_monitor_revel_financial_activity_view.sql")).read()
-body = view.split("CREATE OR REPLACE VIEW", 1)[1].split("COMMENT ON VIEW", 1)[0]
-import re  # noqa: E402
-selected_cols = set()
-for branch in body.split("UNION ALL"):
-    cols = branch.split("SELECT", 1)[1].split("FROM", 1)[0]
-    selected_cols |= {m.group(1) for m in re.finditer(r"AS (\w+)\s*(?:,|$)", cols, re.M)}
-    selected_cols |= {"establishment_id"} if "establishment_id," in cols else set()
-check("view exposes exactly: establishment, activity type, two business dates, three timestamps",
-      selected_cols == {"establishment_id", "activity_type", "order_business_date",
-                        "payment_business_date", "created_at", "updated_at", "ingested_at"},
-      selected_cols)
-check("view grant is to the monitor role only, SELECT only",
-      "GRANT SELECT ON v_monitor_revel_financial_activity TO laynes_monitor" in view
-      and "GRANT ALL" not in view and "payments_v2 TO" not in view)
+check("chat_sql tolerance is still ±0.5%", "RECON_TOLERANCE_PCT = 0.5" in open(os.path.join(ROOT, "chat_sql.py")).read())
+w = World([mark(MC, "PAYMENT", "2026-11-15", "2026-11-15", T(28, 9))])
+w.cs.days = {"2026-11-15": day_with(timing(MC, "+0.60%"))}
+r = hist(w.run(Store(":memory:")), MC, "2026-11-15")[0]
+check("historical verdict carries chat_sql's tolerance (±0.5%) and verdict",
+      r.expected == "orders vs payments within ±0.5%" and r.state == FAIL)
 base = os.environ.get("HISTRECHECK_BASE", "aeead3bb073e8d4aaeba5bdbe214520782fdddba")
 try:
     changed = subprocess.run(["git", "-C", ROOT, "diff", "--name-only", base], capture_output=True,
                              text=True, check=True).stdout.split()
     changed += subprocess.run(["git", "-C", ROOT, "ls-files", "--others", "--exclude-standard"],
                               capture_output=True, text=True, check=True).stdout.split()
-    forbidden = [f for f in changed if f in ("chat_sql.py", "pipeline.py", "revel_completeness.py",
-                                             "hme_load.py", "migration_v2.py")
-                 or f.startswith(("mcp_server/", "r365", "deploy/systemd", "frontend/"))
+    forbidden = [f for f in changed if f in ("chat_sql.py", "pipeline.py", "sync_updated.py", "revel_completeness.py",
+                                             "hme_load.py", "migration_v2.py", "run.sh")
+                 or f.startswith(("mcp_server/", "r365", "deploy/systemd", "frontend/", "backend/"))
                  or (f.startswith("migrations/") and not f.startswith("migrations/68_"))]
-    check("scope: chat_sql / MCP / sync / HME / R365 / timers / other migrations untouched",
+    check("scope: chat_sql / MCP / backend / sync / sweep / HME / R365 / timers / other migrations untouched",
           forbidden == [], forbidden)
 except (subprocess.CalledProcessError, FileNotFoundError) as e:
     check("scope check (git available)", False, e)
 
-# ═══════════════════════════════════════════════════════════════════════════
+print("24. no sensitive record information exposed through monitoring APIs")
+w = World([mark(SHEP, "REFUND", "2026-11-09", "2026-11-25", T(27, 20), 3),
+           mark(MC, "PAYMENT", "2026-11-19", "2026-11-19", T(28, 9))])
+w.cs.days = {"2026-11-09": day_with(mismatch(SHEP))}
+w.cs.fail_on = {"2026-11-19"}
+st = Store(":memory:")
+w.run(st)
+payload = json.dumps({"overview": summary.overview(st, NOW, make_cfg()),
+                      "incidents": [row_dict(x) for x in st.history(100, None, None)]}, default=str)
+leaks = [x for x in ("70000001", "token abc", "synthetic breakdown failure", "order_id", "transaction",
+                     "customer") if x in payload]
+check("overview + incident API payloads carry no ids, tokens or exception text", leaks == [], leaks)
+allowed = {"activity", "order_business_date", "payment_business_date", "count", "last_changed_at"}
+inc = st.active_incident(dedup_key("revel", "sales_reconciliation", SHEP, "2026-11-09"))
+ev = json.loads(inc["evidence"])
+check("incident trigger evidence has only type, dates, count, time",
+      all(set(t) == allowed for t in ev["historical_recheck"]["triggers"]), ev)
+check("durable status exposes counts/dates/states only",
+      set(w.status[1]) <= {"as_of", "max_age_days", "max_dates_per_run", "range", "tracking", "selection",
+                           "rechecked", "backlog_dates", "errors", "skipped_sync", "expired", "deferred"},
+      set(w.status[1]))
+
+print("   ingestion window, kill switch, excluded stores, bounded query")
+w = World([mark(MC, "PAYMENT", "2026-11-15", "2026-11-15", T(28, 9))])
+res = w.run(Store(":memory:"), now=ct(2026, 11, 29, 9, 0))
+check("before 09:45 Chicago: deferred -- no journal read, no historical result, no breakdown",
+      not any("revel_historical_activity" in q for q, _ in w.pg.executed)
+      and [r for r in res if r.check == "historical_recheck"] == [] and hcalls(w) == [])
+w = World([mark(MC, "PAYMENT", "2026-11-15", "2026-11-15", T(28, 9))])
+res = w.run(Store(":memory:"), cfg=make_cfg(historical_recheck_enabled=False))
+check("kill switch -> exactly the old behaviour (no journal read, no historical results)",
+      [r for r in res if r.check == "historical_recheck"] == [] and hist(res) == []
+      and not any("revel_historical" in q for q, _ in w.pg.executed))
+w = World([mark(MC, "PAYMENT", "2026-11-15", "2026-11-15", T(28, 9))])
+res = w.run(Store(":memory:"), cfg=make_cfg(accepted_stores={str(MC): "test exclusion"}))
+check("excluded stores are not re-judged", hist(res, MC) == [])
+check("the journal query is bounded by date (35 days + 7-day expiry tail .. today)",
+      w.last_params["lo"] == date(2026, 10, 18) and w.last_params["hi"] == date(2026, 11, 29), w.last_params)
+
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
 sys.exit(1 if failed else 0)

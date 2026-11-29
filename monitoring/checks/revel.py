@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
 from .. import clock
 from ..config import closure_label
@@ -378,6 +378,8 @@ def reconciliation(ctx) -> list[CheckResult]:
     out: list[CheckResult] = []
     stores = rows(ctx.pg(), "SELECT id, name FROM establishments WHERE active ORDER BY id")
     regular = days_to_check(ctx, cfg)
+    hist_on = cfg.get("historical_recheck_enabled", True)
+    disc = HistoricalDiscovery(ctx, cfg, regular) if hist_on else None   # BEFORE evaluating
     for day in regular:
         d = day.isoformat()
         ready = clock.ready_at(day, cfg["ready_after_local"])
@@ -418,8 +420,10 @@ def reconciliation(ctx) -> list[CheckResult]:
                          "revel-daily-sync logs and sync_state first."]))
         else:
             out.append(CheckResult(state=OK, title="Network Revel reconciliation", **net))
-    if cfg.get("historical_recheck_enabled", True):
-        out += historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular)
+    if hist_on:
+        disc.snapshot(ctx, [(r.store_id, r.business_date, r.state) for r in out
+                            if r.check == CHECK_RECON and r.store_id is not None])
+        out += historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular, disc)
     return out
 
 
@@ -439,164 +443,244 @@ def _missing_store_result(ctx, s, d, cfg) -> CheckResult:
         evidence=cev, actions=_actions("no_data"))
 
 
-# ── historical rechecks driven by later source activity ─────────────────────
-# The regular pass re-evaluates only the last `lookback_days` closed days (plus days
-# with an open incident). A payment, refund, void or ticket change recorded LATER can
-# change an OLDER day's reconciliation (2026-11-25: refunds at Shepherd against
-# tickets from 11-04..11-22 made 11-09 / 11-18 / 11-19 fail with no incident). This
-# pass finds exactly the older store-days that recent, already-synced activity
-# touched (v_monitor_revel_financial_activity: dates and timestamps only, migration
-# 68) and re-evaluates them with the SAME chat_sql verdict, the same ±tolerance and
-# the same categories/severities as the regular pass. Nothing is accepted, netted
-# across days or resolved by this pass except through the normal evidence rule
-# (an incident resolves only when its own store-day is evaluated again and passes).
+# ── historical rechecks driven by later, meaningful source changes ──────────
+# The regular pass judges only the last `lookback_days` closed days (plus days with
+# an open incident). A payment, refund, void, ticket or line-item change that reaches
+# our database LATER can change an OLDER day (2026-11-25: refunds at Shepherd against
+# tickets from 11-04..11-22 made 11-09 / 11-18 / 11-19 fail with no incident).
+#
+# Evidence: migration 68's change journal (revel_financial_change_marks, read through
+# v_monitor_revel_financial_activity). Database triggers record a mark per store and
+# business-date pair whenever an order / payment / item is inserted or deleted, or a
+# column the verdict reads actually changes -- whoever wrote it (sync, completeness
+# repair, backfill). An unchanged row rewritten by the sync records nothing.
+#
+# Durable work tracking: for every store-day the monitor evaluates (regular or
+# historical pass), it stores the SIGNATURE of that store-day's marks as read BEFORE
+# the evaluation (revel_historical_evidence, in the monitor's own SQLite store,
+# committed in the same transaction as the results). A store-day is pending while
+# its current signature differs from the stored one. Pending work therefore cannot
+# age out of a discovery window: it stays pending until it is evaluated, or until
+# the day passes historical_max_age_days, which is recorded as EXPIRED and raised.
+#
+# Verdict: the SAME chat_sql breakdown, ±tolerance, categories and severities as the
+# regular pass. Nothing is accepted, netted across days or resolved here; an incident
+# resolves only when its own store-day is evaluated again and passes.
 CHECK_HIST = "historical_recheck"
 SRC_HIST_STATUS = "revel_historical"
+FINAL_STATES = (OK, FAIL, ACCEPTED)
 
 _ACTIVITY_SQL = """ /* revel_historical_activity */
 SELECT establishment_id, activity_type, order_business_date, payment_business_date,
-       count(*) AS n,
-       max(greatest(created_at, coalesce(updated_at, created_at))) AS last_activity_at,
-       max(greatest(created_at, coalesce(updated_at, created_at),
-                    coalesce(ingested_at, created_at))) AS arrived_at
+       first_changed_at, last_changed_at, change_count
 FROM v_monitor_revel_financial_activity
-WHERE (created_at >= %(since)s OR updated_at >= %(since)s)
-  AND (order_business_date BETWEEN %(oldest)s AND %(newest)s
-       OR payment_business_date BETWEEN %(oldest)s AND %(newest)s)
-GROUP BY 1, 2, 3, 4
+WHERE order_business_date BETWEEN %(lo)s AND %(hi)s
+   OR payment_business_date BETWEEN %(lo)s AND %(hi)s
+"""
+_TRACKING_SQL = """ /* revel_historical_tracking */
+SELECT triggers_enabled, triggers_expected, mark_errors_7d, last_mark_error_at, tracking_since
+FROM v_monitor_revel_change_tracking
 """
 _SYNC_HEALTH_SQL = """ /* revel_historical_sync_health */
 SELECT establishment_id, resource, status, last_success_at FROM sync_state
 WHERE resource IN ('orders_v2', 'payments_v2')
 """
-
-
 def _to_date(v):
     return v if isinstance(v, date) else date.fromisoformat(str(v)[:10])
 
 
-def select_historical(activity: list[dict], *, oldest: date, newest: date, regular_days: set,
-                      last_checked: dict, max_dates: int, sync_ok: set | None) -> dict:
-    """PURE. Which older store-days to re-evaluate, and why.
+def evidence_by_store_day(marks: list[dict]) -> dict:
+    """{(store_id, iso date): [mark, ...]} -- a mark counts for its order date AND its
+    payment date (a refund against an old ticket touches both days)."""
+    out: dict[tuple, list] = {}
+    for m in marks:
+        for d in {m.get("order_business_date"), m.get("payment_business_date")} - {None}:
+            out.setdefault((int(m["establishment_id"]), _to_date(d).isoformat()), []).append(m)
+    return out
 
-    activity      rows of _ACTIVITY_SQL (one per store x activity type x order/payment date)
-    last_checked  {(store_id, iso date): datetime of the last sales_reconciliation result}
-    sync_ok       store ids whose regular sync is currently healthy (None = unknown: none)
 
-    A store-day is a candidate when recent activity names it as the order's business date
-    or the payment's business date, it lies in [oldest, newest], and it is not already
-    re-evaluated by the regular pass. It is PENDING when that activity is newer than the
-    store-day's last reconciliation result (never checked counts as pending; "newer"
-    uses the later of the source timestamps and our ingestion time) -- so a
-    store-day is selected once per new piece of evidence (idempotent). Dates (one
-    breakdown each) are taken most-recent-activity first, up to max_dates; the rest is
-    the backlog, which the next run picks up because nothing marked it checked.
+def signature(ms: list[dict]) -> str:
+    """Identity of the evidence for one store-day. change_count only grows and
+    last_changed_at only moves forward, so ANY later mark (even one committed after
+    a newer-looking timestamp) changes it."""
+    import hashlib
+    parts = sorted(f"{m['activity_type']}|{m.get('order_business_date')}|{m.get('payment_business_date')}|"
+                   f"{int(m['change_count'])}|{_iso(m['last_changed_at'])}" for m in ms)
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:20] if parts else "none"
+
+
+def select_historical(by_day: dict, stored: dict, *, oldest: date, newest: date, regular_days: set,
+                      stores: set, sync_ok: set | None, max_dates: int, expire_from: date) -> dict:
+    """PURE. Which older store-days to re-evaluate now, which wait, which expired.
+
+    by_day   {(store_id, iso date): [mark]} for dates in [expire_from, today]
+    stored   {(store_id, iso date): {"signature", "status", "recorded_at"}} (monitor store)
+    stores   active, non-excluded store ids
+    sync_ok  store ids whose orders/payments sync is healthy (None = unknown: none)
+
+    Pending = a store-day in [oldest, newest], not covered by the regular pass, whose
+    evidence signature differs from the one it was last evaluated against (or never
+    evaluated). Dates are taken FIFO -- the date whose pending evidence is oldest
+    first -- so a steady stream of new activity cannot starve an old date; at most
+    max_dates per run. Pending store-days of a store with an unhealthy sync are
+    skipped (not judged) and stay pending. Pending store-days older than `oldest`
+    (up to expire_from) are EXPIRED: recorded and raised, never silently dropped.
     """
-    cand: dict[tuple, list] = {}
-    for r in activity:
-        dates = {_to_date(r["order_business_date"])}
-        if r.get("payment_business_date") is not None:
-            dates.add(_to_date(r["payment_business_date"]))
-        for d in dates:
-            if not (oldest <= d <= newest) or d in regular_days:
-                continue
-            cand.setdefault((int(r["establishment_id"]), d.isoformat()), []).append({
-                "activity": r["activity_type"],
-                "order_business_date": _to_date(r["order_business_date"]).isoformat(),
-                "payment_business_date": (_to_date(r["payment_business_date"]).isoformat()
-                                          if r.get("payment_business_date") is not None else None),
-                "count": int(r["n"]),
-                "last_activity_at": r["last_activity_at"],
-                # when the evidence reached OUR database: a payment updated in Revel
-                # before a recheck but synced after it must still trigger one
-                "arrived_at": r.get("arrived_at") or r["last_activity_at"]})
-    pending, skipped_sync = {}, []
-    for key, trig in cand.items():
-        newest_act = max(t["arrived_at"] for t in trig)
-        checked = last_checked.get(key)
-        if checked is not None and checked >= newest_act:
-            continue                                    # already evaluated after this evidence
-        if sync_ok is None or key[0] not in sync_ok:
-            skipped_sync.append(key)                    # source not healthy: do not judge
+    pending, skipped, expired = {}, [], []
+    for (est, d), ms in by_day.items():
+        if est not in stores:
             continue
-        pending[key] = sorted(trig, key=lambda t: t["last_activity_at"], reverse=True)
+        day = date.fromisoformat(d)
+        sig = signature(ms)
+        prev = stored.get((est, d))
+        if prev is not None and prev["signature"] == sig:
+            continue
+        if expire_from <= day < oldest:
+            if prev is None or prev["status"] != "EXPIRED" or prev["signature"] != sig:
+                expired.append({"store_id": est, "date": d, "signature": sig})
+            continue
+        if not (oldest <= day <= newest) or day in regular_days:
+            continue
+        if sync_ok is None or est not in sync_ok:
+            skipped.append({"store_id": est, "date": d})
+            continue
+        since = prev["recorded_at"] if prev is not None else None
+        newer = [m for m in ms if since is None or _iso(m["last_changed_at"]) > since] or ms
+        pending[(est, d)] = {"signature": sig, "marks": sorted(newer, key=lambda m: m["last_changed_at"],
+                                                                reverse=True),
+                             "evidence_at": max(m["last_changed_at"] for m in ms)}
     by_date: dict[str, dict] = {}
-    for (est, d), trig in pending.items():
-        by_date.setdefault(d, {})[est] = trig
-    order = sorted(by_date, key=lambda d: (max(t["last_activity_at"] for ts in by_date[d].values()
-                                               for t in ts), d), reverse=True)
+    for (est, d), p in pending.items():
+        by_date.setdefault(d, {})[est] = p
+    order = sorted(by_date, key=lambda d: (min(p["evidence_at"] for p in by_date[d].values()), d))
     take = order[:max(0, max_dates)]
     return {"selected": {d: by_date[d] for d in take},
             "backlog": {d: by_date[d] for d in order[len(take):]},
-            "skipped_sync": sorted(skipped_sync)}
+            "skipped_sync": sorted(skipped, key=lambda x: (x["date"], x["store_id"])),
+            "expired": sorted(expired, key=lambda x: (x["date"], x["store_id"]))}
 
 
-def _public_triggers(trig: list) -> list:
+def _public_triggers(marks: list) -> list:
     """Evidence for an incident / the dashboard: activity type, the two business dates,
-    a count and a time -- never an id, amount, tender or user."""
-    return [{"activity": t["activity"], "order_business_date": t["order_business_date"],
-             "payment_business_date": t["payment_business_date"], "count": t["count"],
-             "last_activity_at": _iso(t["last_activity_at"])} for t in trig[:10]]
+    a change count and a time -- never an id, amount, tender or user."""
+    return [{"activity": m["activity_type"],
+             "order_business_date": _iso(m.get("order_business_date")),
+             "payment_business_date": _iso(m.get("payment_business_date")),
+             "count": int(m["change_count"]),
+             "last_changed_at": _iso(m["last_changed_at"])} for m in marks[:10]]
 
 
-def historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular) -> list[CheckResult]:
-    today = clock.chicago(ctx.now).date()
-    lookback = clock.closed_business_days(ctx.now, cfg["lookback_days"])
-    newest = (min(lookback) if lookback else today) - timedelta(days=1)
-    oldest = today - timedelta(days=cfg["historical_max_age_days"])
-    window_h = cfg["historical_activity_window_hours"]
+def _record_evidence(ctx, rows: list[tuple]):
+    """Buffer (store_id, date, signature, status, result_state) writes; the engine
+    commits them with this check's results, or drops them if the check crashed."""
+    if rows:
+        now = ctx.now
+        ctx.store_writes.append(lambda store: store.record_revel_evidence(rows, now))
+
+
+class HistoricalDiscovery:
+    """Read BEFORE the regular pass, so every evidence signature recorded for a
+    store-day describes data the evaluation that follows can already see."""
+
+    def __init__(self, ctx, cfg, regular):
+        self.ok, self.deferred, self.error, self.tracking = False, False, None, None
+        self.by_day, self.sync, self.marks = {}, [], []
+        today = clock.chicago(ctx.now).date()
+        lookback = clock.closed_business_days(ctx.now, cfg["lookback_days"])
+        self.lookback = lookback
+        self.newest = (min(lookback) if lookback else today) - timedelta(days=1)
+        self.oldest = today - timedelta(days=cfg["historical_max_age_days"])
+        self.expire_from = self.oldest - timedelta(days=cfg["historical_expired_tail_days"])
+        # Stay out of the daily ingestion window: until the latest closed day is ready
+        # (ready_after_local, next morning) the sync may be mid-write.
+        if lookback and ctx.now < clock.ready_at(max(lookback), cfg["ready_after_local"]):
+            self.deferred = True
+            return
+        try:
+            self.tracking = rows(ctx.pg(), _TRACKING_SQL)[0]
+            self.marks = rows(ctx.pg(), _ACTIVITY_SQL, {"lo": self.expire_from, "hi": today})
+            self.sync = rows(ctx.pg(), _SYNC_HEALTH_SQL)
+        except Exception as e:  # noqa: BLE001 -- psycopg2.Error, missing view, lost connection
+            try:
+                ctx.pg().rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            self.error = type(e).__name__
+            return
+        self.by_day = evidence_by_store_day(self.marks)
+        self.ok = True
+
+    def snapshot(self, ctx, evaluated: list[tuple]):
+        """Record the evidence each (store_id, date, state) was evaluated against."""
+        if self.ok:
+            _record_evidence(ctx, [(e, d, signature(self.by_day.get((e, d), [])), "EVALUATED", st)
+                                   for e, d, st in evaluated if st in FINAL_STATES])
+
+
+def historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular, disc) -> list[CheckResult]:
     names = {s["id"]: s["name"] for s in stores}
     net = dict(source=SRC_REVEL, check=CHECK_HIST)
     out: list[CheckResult] = []
-    detail = {"as_of": ctx.now.isoformat(), "activity_window_hours": window_h,
-              "max_age_days": cfg["historical_max_age_days"],
+    detail = {"as_of": ctx.now.isoformat(), "max_age_days": cfg["historical_max_age_days"],
               "max_dates_per_run": cfg["historical_max_dates_per_run"],
-              "range": [oldest.isoformat(), newest.isoformat()]}
-    # Stay out of the daily ingestion window: until the latest closed day is ready
-    # (ready_after_local on the next morning) the sync may be mid-write, so nothing
-    # older is judged and no historical result is written (all keys stay untouched).
-    if lookback and ctx.now < clock.ready_at(max(lookback), cfg["ready_after_local"]):
+              "range": [disc.oldest.isoformat(), disc.newest.isoformat()]}
+    if disc.deferred:
         detail["deferred"] = "daily Revel sync window"
         ctx.source_status(SRC_HIST_STATUS, None, detail)
         return []
-    try:
-        activity = rows(ctx.pg(), _ACTIVITY_SQL, {"since": ctx.now - timedelta(hours=window_h),
-                                                   "oldest": oldest, "newest": newest})
-        sync = rows(ctx.pg(), _SYNC_HEALTH_SQL)
-    except Exception as e:  # noqa: BLE001 -- psycopg2.Error, a missing view, a lost connection
-        # Fail closed: no older day is judged from an incomplete selection, and the gap
-        # is visible. The regular pass above is unaffected.
-        try:
-            ctx.pg().rollback()
-        except Exception:  # noqa: BLE001
-            pass
-        detail["selection"] = {"available": False, "error_class": type(e).__name__}
+    if not disc.ok:
+        # Fail closed: nothing older is judged from an unreadable journal, and the gap is
+        # visible. The regular pass is unaffected.
+        detail["selection"] = {"available": False, "error_class": disc.error}
         ctx.source_status(SRC_HIST_STATUS, None, detail)
         return [CheckResult(state=FAIL, severity=WARNING, qualifier="selection",
                             category="historical_selection_unavailable",
                             title="Historical reconciliation rechecks unavailable",
-                            expected="recent Revel activity readable (v_monitor_revel_financial_activity)",
-                            actual=f"activity query failed ({type(e).__name__})",
+                            expected="Revel change journal readable (v_monitor_revel_financial_activity)",
+                            actual=f"change journal query failed ({disc.error})",
                             actions=["Apply migration 68 and the monitor grant, or check the monitor's "
                                      "database access. Recent and open-incident days are still checked."],
                             **net)]
+    trk = disc.tracking or {}
+    gaps = []
+    if int(trk.get("triggers_enabled") or 0) < int(trk.get("triggers_expected") or 9):
+        gaps.append(f"{trk.get('triggers_enabled')} of {trk.get('triggers_expected')} change "
+                    f"triggers enabled")
+    if int(trk.get("mark_errors_7d") or 0) > 0:
+        gaps.append(f"{trk['mark_errors_7d']} change mark failure(s) in 7 days "
+                    f"(last {_iso(trk.get('last_mark_error_at'))})")
+    detail["tracking"] = {"triggers_enabled": trk.get("triggers_enabled"),
+                          "triggers_expected": trk.get("triggers_expected"),
+                          "mark_errors_7d": trk.get("mark_errors_7d"),
+                          "tracking_since": _iso(trk.get("tracking_since"))}
+    if gaps:
+        # Known marks are still processed below, but the journal may be missing changes:
+        # never report it as complete.
+        out.append(CheckResult(state=FAIL, severity=WARNING, qualifier="selection",
+                               category="historical_tracking_incomplete",
+                               title="Revel change tracking is incomplete",
+                               expected="all 9 change triggers enabled and no mark failures",
+                               actual="; ".join(gaps),
+                               actions=["Re-apply migration 68 outside the sync window. Changes made while "
+                                        "tracking was incomplete are not in the journal: recheck the affected "
+                                        "dates manually (scoped), then this clears after 7 days without "
+                                        "failures."], **net))
+    else:
+        out.append(CheckResult(state=OK, title="Revel change journal complete and readable",
+                               qualifier="selection", **net))
     max_age = timedelta(hours=cfg["sync_max_age_hours"])
     health: dict[int, list] = {}
-    for r in sync:
+    for r in disc.sync:
         health.setdefault(r["establishment_id"], []).append(r)
     sync_ok = {est for est, rs in health.items() if len(rs) == 2 and all(
         (x["status"] or "").lower() in ("success", "ok") and x["last_success_at"] is not None
         and ctx.now - x["last_success_at"] <= max_age for x in rs)}
-    last_checked = {}
-    for r in ctx.store.latest_results(SRC_REVEL):
-        if r["check_name"] == CHECK_RECON and r["store_id"] is not None and r["business_date"]:
-            last_checked[(int(r["store_id"]), r["business_date"])] = datetime.fromisoformat(r["checked_at"])
-    sel = select_historical(activity, oldest=oldest, newest=newest, regular_days=set(regular),
-                            last_checked=last_checked, max_dates=cfg["historical_max_dates_per_run"],
-                            sync_ok=sync_ok)
-    out.append(CheckResult(state=OK, title="Historical recheck selection read recent activity",
-                           qualifier="selection", **net))
-    errors, done = [], []
+    stored = ctx.store.revel_evidence(disc.expire_from.isoformat())
+    sel = select_historical(disc.by_day, stored, oldest=disc.oldest, newest=disc.newest,
+                            regular_days=set(regular), stores={s["id"] for s in stores} - set(accepted),
+                            sync_ok=sync_ok, max_dates=cfg["historical_max_dates_per_run"],
+                            expire_from=disc.expire_from)
+    errors, done, evaluated = [], [], []
     for d, per_store in sel["selected"].items():
         day = date.fromisoformat(d)
         try:
@@ -604,34 +688,36 @@ def historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular) -> list[Che
                 b = C.revel_store_breakdown(d, (day + timedelta(days=1)).isoformat())
         except Exception as e:  # noqa: BLE001 -- one failed date must not stop the others
             errors.append({"date": d, "error_class": type(e).__name__})
-            continue           # nothing recorded for its keys: the next run retries it
+            continue           # no evidence recorded: the date stays pending and is retried
         rowmap = {s["establishment_id"]: s for s in b["stores"]}
         outcomes = []
-        for est, trig in sorted(per_store.items()):
-            if est in accepted:
-                continue
+        for est, p in sorted(per_store.items()):
             s = rowmap.get(est)
             r = (_classify(ctx, s, d, tol, cfg, accepted) if s is not None
                  else _missing_store_result(ctx, {"id": est, "name": names.get(est)}, d, cfg))
+            review = r.state == FAIL
             r.evidence = {**(r.evidence or {}),
                           "historical_recheck": {
-                              "reason": "later Revel activity touched this business date",
-                              "triggers": _public_triggers(trig),
-                              "activity_window_hours": window_h},
-                          "accounting_review_required": r.state == FAIL}
+                              "reason": "a later Revel change touched this business date",
+                              "triggers": _public_triggers(p["marks"])},
+                          "accounting_review_required": review}
             out.append(r)
-            # Open-incident days are re-checked by the regular pass, so a historical
-            # FAIL here opens a NEW incident and an OK only refreshes the result.
+            evaluated.append((est, d, p["signature"], "EVALUATED", r.state))
             outcomes.append({
                 "store_id": est, "state": r.state, "category": r.category,
                 "incident": ("existing" if ctx.store.active_incident(r.key) is not None
                              else "new" if r.state == FAIL else "none"),
-                "accounting_review_required": r.state == FAIL,
-                "triggers": sorted({t["activity"] for t in trig}),
-                "trigger_dates": sorted({x for t in trig for x in (t["order_business_date"],
-                                                                  t["payment_business_date"]) if x}),
-                "last_activity_at": _iso(max(t["last_activity_at"] for t in trig))})
+                "accounting_review_required": review,
+                "triggers": sorted({m["activity_type"] for m in p["marks"]}),
+                "trigger_dates": sorted({_iso(x) for m in p["marks"] for x in
+                                         (m.get("order_business_date"), m.get("payment_business_date")) if x}),
+                "last_activity_at": _iso(p["evidence_at"])})
         done.append({"date": d, "checked_at": ctx.now.isoformat(), "stores": outcomes})
+    _record_evidence(ctx, evaluated + [(x["store_id"], x["date"], x["signature"], "EXPIRED", None)
+                                       for x in sel["expired"]])
+    # Aging: evidence for days older than the expiry tail can never be pending again.
+    prune_before = (disc.expire_from - timedelta(days=1)).isoformat()
+    ctx.store_writes.append(lambda store: store.prune_revel_evidence(prune_before))
     if errors:
         out.append(CheckResult(state=FAIL, severity=WARNING, qualifier="rechecks",
                                category="historical_recheck_failed",
@@ -644,26 +730,43 @@ def historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular) -> list[Che
         out.append(CheckResult(state=OK, title="Historical reconciliation rechecks completed",
                                qualifier="rechecks", **net))
     stale_after = timedelta(hours=cfg["historical_backlog_warn_hours"])
+    waiting = {**sel["backlog"], **{e["date"]: None for e in errors}}
     stuck = sorted(d for d, ps in sel["backlog"].items()
-                   if ctx.now - min(t["arrived_at"] for ts in ps.values() for t in ts) > stale_after)
+                   if ctx.now - min(p["evidence_at"] for p in ps.values()) > stale_after)
     if stuck:
         out.append(CheckResult(state=FAIL, severity=WARNING, qualifier="backlog",
                                category="historical_recheck_backlog",
                                title="Historical reconciliation recheck backlog is not draining",
                                expected=f"at most {cfg['historical_max_dates_per_run']} dates per hourly run",
-                               actual=f"{len(sel['backlog'])} date(s) waiting; oldest evidence older "
-                                      f"than {cfg['historical_backlog_warn_hours']} h: {', '.join(stuck[:10])}",
+                               actual=f"{len(sel['backlog'])} date(s) waiting; evidence older than "
+                                      f"{cfg['historical_backlog_warn_hours']} h: {', '.join(stuck[:10])}",
                                actions=["Raise revel.historical_max_dates_per_run or investigate the "
-                                        "activity volume; nothing is skipped, only delayed."],
+                                        "change volume; nothing is skipped, only delayed."],
                                **net))
     else:
         out.append(CheckResult(state=OK if not sel["backlog"] else PENDING,
                                title=(f"{len(sel['backlog'])} date(s) queued for the next run"
                                       if sel["backlog"] else "No historical recheck backlog"),
                                qualifier="backlog", **net))
-    detail.update(selection={"available": True, "activity_rows": len(activity)}, rechecked=done,
-                  backlog_dates=sorted(sel["backlog"]), errors=errors,
-                  skipped_sync=[{"store_id": e, "date": d} for e, d in sel["skipped_sync"][:50]])
+    recent_expired = sorted({(r[0], r[1]) for r in ctx.store.revel_expired_since(
+        ctx.now - timedelta(days=cfg["historical_expired_tail_days"]))}
+        | {(x["store_id"], x["date"]) for x in sel["expired"]})
+    if recent_expired:
+        out.append(CheckResult(state=FAIL, severity=WARNING, qualifier="expired",
+                               category="historical_recheck_expired",
+                               title="Changed historical days aged out before they were re-checked",
+                               expected=f"every changed day re-checked within {cfg['historical_max_age_days']} days",
+                               actual=f"{len(recent_expired)} store-day(s): " + ", ".join(
+                                   f"{names.get(e, e)} {d}" for e, d in recent_expired[:10]),
+                               actions=["Re-check these store-days manually; the monitor no longer "
+                                        "evaluates days older than revel.historical_max_age_days."],
+                               **net))
+    else:
+        out.append(CheckResult(state=OK, title="No changed historical day aged out unchecked",
+                               qualifier="expired", **net))
+    detail.update(selection={"available": True, "journal_rows": len(disc.marks)}, rechecked=done,
+                  backlog_dates=sorted(waiting), errors=errors,
+                  skipped_sync=sel["skipped_sync"][:50], expired=sel["expired"][:50])
     ctx.source_status(SRC_HIST_STATUS, ctx.now if done else None, detail)
     return out
 
