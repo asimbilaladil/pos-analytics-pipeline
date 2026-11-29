@@ -379,6 +379,10 @@ CLOSURE_EV = {}                    # est -> closure_evidence row (default: genui
 pg = FakePG([
     ("closure_evidence", lambda p: [CLOSURE_EV.get(p["est"], closure_ev())]),
     ("FROM establishments WHERE active", STORES),
+    ("revel_historical_activity", []),      # historical rechecks: no later changes here
+    ("revel_historical_sync_health", []),   # (covered by test_monitoring_revel_historical.py)
+    ("revel_historical_tracking", [{"triggers_enabled": 9, "triggers_expected": 9, "mark_errors_7d": 0,
+                                    "last_mark_error_at": None, "tracking_since": None}]),
     ("c.closed IS NOT TRUE", lambda p: [{"open_tickets": open_due[p["est"]][0],
                                          "open_due": open_due[p["est"]][1]}]),
 ])

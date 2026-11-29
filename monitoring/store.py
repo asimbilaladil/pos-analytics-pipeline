@@ -403,6 +403,45 @@ class Store:
                  checked_at=excluded.checked_at""",
             (source, last_success_at, _j(detail), iso(now)))
 
+    # ── revel historical rechecks: evaluated-against-evidence snapshots ───
+    # Not part of the versioned SCHEMA: created on first use by the monitor process
+    # (readers such as the dashboard API never touch it), so no version bump.
+    _REVEL_EVIDENCE_DDL = """CREATE TABLE IF NOT EXISTS revel_historical_evidence (
+        store_id      INTEGER NOT NULL,
+        business_date TEXT    NOT NULL,
+        signature     TEXT    NOT NULL,
+        status        TEXT    NOT NULL CHECK (status IN ('EVALUATED', 'EXPIRED')),
+        result_state  TEXT,
+        recorded_at   TEXT    NOT NULL,
+        PRIMARY KEY (store_id, business_date))"""
+
+    def revel_evidence(self, since_date: str) -> dict:
+        self.db.execute(self._REVEL_EVIDENCE_DDL)
+        return {(r[0], r[1]): {"signature": r[2], "status": r[3], "recorded_at": r[4]}
+                for r in self.db.execute(
+                    "SELECT store_id, business_date, signature, status, recorded_at "
+                    "FROM revel_historical_evidence WHERE business_date >= ?", (since_date,))}
+
+    def revel_expired_since(self, recorded_after: datetime) -> list[tuple]:
+        self.db.execute(self._REVEL_EVIDENCE_DDL)
+        return self.db.execute(
+            "SELECT store_id, business_date FROM revel_historical_evidence "
+            "WHERE status = 'EXPIRED' AND recorded_at >= ?", (iso(recorded_after),)).fetchall()
+
+    def record_revel_evidence(self, rows: list[tuple], now: datetime):
+        """rows: (store_id, business_date, signature, status, result_state)."""
+        self.db.execute(self._REVEL_EVIDENCE_DDL)
+        self.db.executemany(
+            "INSERT INTO revel_historical_evidence (store_id, business_date, signature, status, "
+            "result_state, recorded_at) VALUES (?,?,?,?,?,?) ON CONFLICT(store_id, business_date) "
+            "DO UPDATE SET signature=excluded.signature, status=excluded.status, "
+            "result_state=excluded.result_state, recorded_at=excluded.recorded_at",
+            [(*r, iso(now)) for r in rows])
+
+    def prune_revel_evidence(self, before_date: str):
+        self.db.execute(self._REVEL_EVIDENCE_DDL)
+        self.db.execute("DELETE FROM revel_historical_evidence WHERE business_date < ?", (before_date,))
+
     def source_statuses(self):
         return self.db.execute("SELECT * FROM source_status ORDER BY source").fetchall()
 
