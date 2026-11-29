@@ -75,7 +75,11 @@ DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;
 CREATE TABLE establishments (id int PRIMARY KEY, name text, active bool DEFAULT true);
 CREATE TABLE sync_state (establishment_id int, resource text, last_success_at timestamptz,
                          window_end timestamptz, status text, updated_at timestamptz);
-CREATE TABLE orders_v2 (id bigint PRIMARY KEY, establishment_id int, created_date timestamptz);
+CREATE TABLE orders_v2 (id bigint PRIMARY KEY, establishment_id int, created_date timestamptz,
+                        updated_date timestamptz, ingested_at timestamptz DEFAULT now());
+CREATE TABLE payments_v2 (id bigint PRIMARY KEY, order_id bigint, establishment_id int, amount numeric,
+                          deleted bool, created_date timestamptz, updated_date timestamptz,
+                          ingested_at timestamptz DEFAULT now());
 CREATE TABLE v_orders_classified (id bigint, establishment_id int, txn_class text,
     final_total numeric, item_count int, business_date date, closed bool,
     created_date timestamptz, pickup_time timestamptz);
@@ -118,7 +122,8 @@ CREATE TABLE chat_query_log (id bigint, asked_at timestamptz, error text, steps 
 """
 cur.execute(DDL)
 # The completeness-sweep table and the monitor's narrow view, from the real migrations.
-for mig in ("66_revel_completeness_sweep.sql", "67_monitor_revel_completeness_view.sql"):
+for mig in ("66_revel_completeness_sweep.sql", "67_monitor_revel_completeness_view.sql",
+            "68_monitor_revel_financial_activity_view.sql"):
     cur.execute(open(os.path.join(ROOT, "migrations", mig)).read())
 ro, mon = os.environ["DB_RO_USER"], os.environ["MONITOR_DB_USER"]
 cur.execute(f"GRANT USAGE ON SCHEMA public TO {ro}")

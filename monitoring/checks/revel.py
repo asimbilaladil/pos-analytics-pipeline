@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from .. import clock
 from ..config import closure_label
@@ -377,7 +377,8 @@ def reconciliation(ctx) -> list[CheckResult]:
     accepted = {int(k): v for k, v in cfg["accepted_stores"].items()}
     out: list[CheckResult] = []
     stores = rows(ctx.pg(), "SELECT id, name FROM establishments WHERE active ORDER BY id")
-    for day in days_to_check(ctx, cfg):
+    regular = days_to_check(ctx, cfg)
+    for day in regular:
         d = day.isoformat()
         ready = clock.ready_at(day, cfg["ready_after_local"])
         if ctx.now < ready:
@@ -398,23 +399,13 @@ def reconciliation(ctx) -> list[CheckResult]:
             if r.state == FAIL and r.severity == HIGH:
                 hard += 1
             out.append(r)
-        closed = cfg["accepted_closed_dates"].get(d)
         for s in stores:                  # an active store with no row at all
             if s["id"] in seen or s["id"] in accepted:
                 continue
-            why, cev = (closed, {}) if closed else _store_closure(ctx, s["id"], d)
-            if why:
-                out.append(CheckResult(source=SRC_REVEL, check=CHECK_RECON, state=ACCEPTED,
-                                       store_id=s["id"], store_name=s["name"], business_date=d,
-                                       title=f"Closed: {why}", evidence=cev))
-            else:
+            r = _missing_store_result(ctx, s, d, cfg)
+            if r.state == FAIL:
                 hard += 1
-                out.append(CheckResult(
-                    source=SRC_REVEL, check=CHECK_RECON, state=FAIL, severity=HIGH,
-                    store_id=s["id"], store_name=s["name"], business_date=d,
-                    category="no_data", title="No Revel orders or payments for the day",
-                    expected="orders and payments for a trading day", actual="none",
-                    evidence=cev, actions=_actions("no_data")))
+            out.append(r)
         n = len(stores) - len(accepted)
         net = dict(source=SRC_REVEL, check=CHECK_NETWORK, business_date=d,
                    expected=f"most stores reconciled within ±{tol}%")
@@ -427,6 +418,253 @@ def reconciliation(ctx) -> list[CheckResult]:
                          "revel-daily-sync logs and sync_state first."]))
         else:
             out.append(CheckResult(state=OK, title="Network Revel reconciliation", **net))
+    if cfg.get("historical_recheck_enabled", True):
+        out += historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular)
+    return out
+
+
+def _missing_store_result(ctx, s, d, cfg) -> CheckResult:
+    """An active store with no breakdown row for day d: an accepted closure, or no_data."""
+    closed = cfg["accepted_closed_dates"].get(d)
+    why, cev = (closed, {}) if closed else _store_closure(ctx, s["id"], d)
+    if why:
+        return CheckResult(source=SRC_REVEL, check=CHECK_RECON, state=ACCEPTED,
+                           store_id=s["id"], store_name=s["name"], business_date=d,
+                           title=f"Closed: {why}", evidence=cev)
+    return CheckResult(
+        source=SRC_REVEL, check=CHECK_RECON, state=FAIL, severity=HIGH,
+        store_id=s["id"], store_name=s["name"], business_date=d,
+        category="no_data", title="No Revel orders or payments for the day",
+        expected="orders and payments for a trading day", actual="none",
+        evidence=cev, actions=_actions("no_data"))
+
+
+# ── historical rechecks driven by later source activity ─────────────────────
+# The regular pass re-evaluates only the last `lookback_days` closed days (plus days
+# with an open incident). A payment, refund, void or ticket change recorded LATER can
+# change an OLDER day's reconciliation (2026-11-25: refunds at Shepherd against
+# tickets from 11-04..11-22 made 11-09 / 11-18 / 11-19 fail with no incident). This
+# pass finds exactly the older store-days that recent, already-synced activity
+# touched (v_monitor_revel_financial_activity: dates and timestamps only, migration
+# 68) and re-evaluates them with the SAME chat_sql verdict, the same ±tolerance and
+# the same categories/severities as the regular pass. Nothing is accepted, netted
+# across days or resolved by this pass except through the normal evidence rule
+# (an incident resolves only when its own store-day is evaluated again and passes).
+CHECK_HIST = "historical_recheck"
+SRC_HIST_STATUS = "revel_historical"
+
+_ACTIVITY_SQL = """ /* revel_historical_activity */
+SELECT establishment_id, activity_type, order_business_date, payment_business_date,
+       count(*) AS n,
+       max(greatest(created_at, coalesce(updated_at, created_at))) AS last_activity_at,
+       max(greatest(created_at, coalesce(updated_at, created_at),
+                    coalesce(ingested_at, created_at))) AS arrived_at
+FROM v_monitor_revel_financial_activity
+WHERE (created_at >= %(since)s OR updated_at >= %(since)s)
+  AND (order_business_date BETWEEN %(oldest)s AND %(newest)s
+       OR payment_business_date BETWEEN %(oldest)s AND %(newest)s)
+GROUP BY 1, 2, 3, 4
+"""
+_SYNC_HEALTH_SQL = """ /* revel_historical_sync_health */
+SELECT establishment_id, resource, status, last_success_at FROM sync_state
+WHERE resource IN ('orders_v2', 'payments_v2')
+"""
+
+
+def _to_date(v):
+    return v if isinstance(v, date) else date.fromisoformat(str(v)[:10])
+
+
+def select_historical(activity: list[dict], *, oldest: date, newest: date, regular_days: set,
+                      last_checked: dict, max_dates: int, sync_ok: set | None) -> dict:
+    """PURE. Which older store-days to re-evaluate, and why.
+
+    activity      rows of _ACTIVITY_SQL (one per store x activity type x order/payment date)
+    last_checked  {(store_id, iso date): datetime of the last sales_reconciliation result}
+    sync_ok       store ids whose regular sync is currently healthy (None = unknown: none)
+
+    A store-day is a candidate when recent activity names it as the order's business date
+    or the payment's business date, it lies in [oldest, newest], and it is not already
+    re-evaluated by the regular pass. It is PENDING when that activity is newer than the
+    store-day's last reconciliation result (never checked counts as pending; "newer"
+    uses the later of the source timestamps and our ingestion time) -- so a
+    store-day is selected once per new piece of evidence (idempotent). Dates (one
+    breakdown each) are taken most-recent-activity first, up to max_dates; the rest is
+    the backlog, which the next run picks up because nothing marked it checked.
+    """
+    cand: dict[tuple, list] = {}
+    for r in activity:
+        dates = {_to_date(r["order_business_date"])}
+        if r.get("payment_business_date") is not None:
+            dates.add(_to_date(r["payment_business_date"]))
+        for d in dates:
+            if not (oldest <= d <= newest) or d in regular_days:
+                continue
+            cand.setdefault((int(r["establishment_id"]), d.isoformat()), []).append({
+                "activity": r["activity_type"],
+                "order_business_date": _to_date(r["order_business_date"]).isoformat(),
+                "payment_business_date": (_to_date(r["payment_business_date"]).isoformat()
+                                          if r.get("payment_business_date") is not None else None),
+                "count": int(r["n"]),
+                "last_activity_at": r["last_activity_at"],
+                # when the evidence reached OUR database: a payment updated in Revel
+                # before a recheck but synced after it must still trigger one
+                "arrived_at": r.get("arrived_at") or r["last_activity_at"]})
+    pending, skipped_sync = {}, []
+    for key, trig in cand.items():
+        newest_act = max(t["arrived_at"] for t in trig)
+        checked = last_checked.get(key)
+        if checked is not None and checked >= newest_act:
+            continue                                    # already evaluated after this evidence
+        if sync_ok is None or key[0] not in sync_ok:
+            skipped_sync.append(key)                    # source not healthy: do not judge
+            continue
+        pending[key] = sorted(trig, key=lambda t: t["last_activity_at"], reverse=True)
+    by_date: dict[str, dict] = {}
+    for (est, d), trig in pending.items():
+        by_date.setdefault(d, {})[est] = trig
+    order = sorted(by_date, key=lambda d: (max(t["last_activity_at"] for ts in by_date[d].values()
+                                               for t in ts), d), reverse=True)
+    take = order[:max(0, max_dates)]
+    return {"selected": {d: by_date[d] for d in take},
+            "backlog": {d: by_date[d] for d in order[len(take):]},
+            "skipped_sync": sorted(skipped_sync)}
+
+
+def _public_triggers(trig: list) -> list:
+    """Evidence for an incident / the dashboard: activity type, the two business dates,
+    a count and a time -- never an id, amount, tender or user."""
+    return [{"activity": t["activity"], "order_business_date": t["order_business_date"],
+             "payment_business_date": t["payment_business_date"], "count": t["count"],
+             "last_activity_at": _iso(t["last_activity_at"])} for t in trig[:10]]
+
+
+def historical_rechecks(ctx, C, cfg, tol, accepted, stores, regular) -> list[CheckResult]:
+    today = clock.chicago(ctx.now).date()
+    lookback = clock.closed_business_days(ctx.now, cfg["lookback_days"])
+    newest = (min(lookback) if lookback else today) - timedelta(days=1)
+    oldest = today - timedelta(days=cfg["historical_max_age_days"])
+    window_h = cfg["historical_activity_window_hours"]
+    names = {s["id"]: s["name"] for s in stores}
+    net = dict(source=SRC_REVEL, check=CHECK_HIST)
+    out: list[CheckResult] = []
+    detail = {"as_of": ctx.now.isoformat(), "activity_window_hours": window_h,
+              "max_age_days": cfg["historical_max_age_days"],
+              "max_dates_per_run": cfg["historical_max_dates_per_run"],
+              "range": [oldest.isoformat(), newest.isoformat()]}
+    # Stay out of the daily ingestion window: until the latest closed day is ready
+    # (ready_after_local on the next morning) the sync may be mid-write, so nothing
+    # older is judged and no historical result is written (all keys stay untouched).
+    if lookback and ctx.now < clock.ready_at(max(lookback), cfg["ready_after_local"]):
+        detail["deferred"] = "daily Revel sync window"
+        ctx.source_status(SRC_HIST_STATUS, None, detail)
+        return []
+    try:
+        activity = rows(ctx.pg(), _ACTIVITY_SQL, {"since": ctx.now - timedelta(hours=window_h),
+                                                   "oldest": oldest, "newest": newest})
+        sync = rows(ctx.pg(), _SYNC_HEALTH_SQL)
+    except Exception as e:  # noqa: BLE001 -- psycopg2.Error, a missing view, a lost connection
+        # Fail closed: no older day is judged from an incomplete selection, and the gap
+        # is visible. The regular pass above is unaffected.
+        try:
+            ctx.pg().rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        detail["selection"] = {"available": False, "error_class": type(e).__name__}
+        ctx.source_status(SRC_HIST_STATUS, None, detail)
+        return [CheckResult(state=FAIL, severity=WARNING, qualifier="selection",
+                            category="historical_selection_unavailable",
+                            title="Historical reconciliation rechecks unavailable",
+                            expected="recent Revel activity readable (v_monitor_revel_financial_activity)",
+                            actual=f"activity query failed ({type(e).__name__})",
+                            actions=["Apply migration 68 and the monitor grant, or check the monitor's "
+                                     "database access. Recent and open-incident days are still checked."],
+                            **net)]
+    max_age = timedelta(hours=cfg["sync_max_age_hours"])
+    health: dict[int, list] = {}
+    for r in sync:
+        health.setdefault(r["establishment_id"], []).append(r)
+    sync_ok = {est for est, rs in health.items() if len(rs) == 2 and all(
+        (x["status"] or "").lower() in ("success", "ok") and x["last_success_at"] is not None
+        and ctx.now - x["last_success_at"] <= max_age for x in rs)}
+    last_checked = {}
+    for r in ctx.store.latest_results(SRC_REVEL):
+        if r["check_name"] == CHECK_RECON and r["store_id"] is not None and r["business_date"]:
+            last_checked[(int(r["store_id"]), r["business_date"])] = datetime.fromisoformat(r["checked_at"])
+    sel = select_historical(activity, oldest=oldest, newest=newest, regular_days=set(regular),
+                            last_checked=last_checked, max_dates=cfg["historical_max_dates_per_run"],
+                            sync_ok=sync_ok)
+    out.append(CheckResult(state=OK, title="Historical recheck selection read recent activity",
+                           qualifier="selection", **net))
+    errors, done = [], []
+    for d, per_store in sel["selected"].items():
+        day = date.fromisoformat(d)
+        try:
+            with monitor_connection(ctx, C):
+                b = C.revel_store_breakdown(d, (day + timedelta(days=1)).isoformat())
+        except Exception as e:  # noqa: BLE001 -- one failed date must not stop the others
+            errors.append({"date": d, "error_class": type(e).__name__})
+            continue           # nothing recorded for its keys: the next run retries it
+        rowmap = {s["establishment_id"]: s for s in b["stores"]}
+        outcomes = []
+        for est, trig in sorted(per_store.items()):
+            if est in accepted:
+                continue
+            s = rowmap.get(est)
+            r = (_classify(ctx, s, d, tol, cfg, accepted) if s is not None
+                 else _missing_store_result(ctx, {"id": est, "name": names.get(est)}, d, cfg))
+            r.evidence = {**(r.evidence or {}),
+                          "historical_recheck": {
+                              "reason": "later Revel activity touched this business date",
+                              "triggers": _public_triggers(trig),
+                              "activity_window_hours": window_h},
+                          "accounting_review_required": r.state == FAIL}
+            out.append(r)
+            # Open-incident days are re-checked by the regular pass, so a historical
+            # FAIL here opens a NEW incident and an OK only refreshes the result.
+            outcomes.append({
+                "store_id": est, "state": r.state, "category": r.category,
+                "incident": ("existing" if ctx.store.active_incident(r.key) is not None
+                             else "new" if r.state == FAIL else "none"),
+                "accounting_review_required": r.state == FAIL,
+                "triggers": sorted({t["activity"] for t in trig}),
+                "trigger_dates": sorted({x for t in trig for x in (t["order_business_date"],
+                                                                  t["payment_business_date"]) if x}),
+                "last_activity_at": _iso(max(t["last_activity_at"] for t in trig))})
+        done.append({"date": d, "checked_at": ctx.now.isoformat(), "stores": outcomes})
+    if errors:
+        out.append(CheckResult(state=FAIL, severity=WARNING, qualifier="rechecks",
+                               category="historical_recheck_failed",
+                               title="Historical reconciliation recheck failed for some dates",
+                               expected="every selected date re-evaluated",
+                               actual=", ".join(f"{e['date']} ({e['error_class']})" for e in errors),
+                               actions=["The dates stay pending and are retried on the next hourly run."],
+                               **net))
+    else:
+        out.append(CheckResult(state=OK, title="Historical reconciliation rechecks completed",
+                               qualifier="rechecks", **net))
+    stale_after = timedelta(hours=cfg["historical_backlog_warn_hours"])
+    stuck = sorted(d for d, ps in sel["backlog"].items()
+                   if ctx.now - min(t["arrived_at"] for ts in ps.values() for t in ts) > stale_after)
+    if stuck:
+        out.append(CheckResult(state=FAIL, severity=WARNING, qualifier="backlog",
+                               category="historical_recheck_backlog",
+                               title="Historical reconciliation recheck backlog is not draining",
+                               expected=f"at most {cfg['historical_max_dates_per_run']} dates per hourly run",
+                               actual=f"{len(sel['backlog'])} date(s) waiting; oldest evidence older "
+                                      f"than {cfg['historical_backlog_warn_hours']} h: {', '.join(stuck[:10])}",
+                               actions=["Raise revel.historical_max_dates_per_run or investigate the "
+                                        "activity volume; nothing is skipped, only delayed."],
+                               **net))
+    else:
+        out.append(CheckResult(state=OK if not sel["backlog"] else PENDING,
+                               title=(f"{len(sel['backlog'])} date(s) queued for the next run"
+                                      if sel["backlog"] else "No historical recheck backlog"),
+                               qualifier="backlog", **net))
+    detail.update(selection={"available": True, "activity_rows": len(activity)}, rechecked=done,
+                  backlog_dates=sorted(sel["backlog"]), errors=errors,
+                  skipped_sync=[{"store_id": e, "date": d} for e, d in sel["skipped_sync"][:50]])
+    ctx.source_status(SRC_HIST_STATUS, ctx.now if done else None, detail)
     return out
 
 

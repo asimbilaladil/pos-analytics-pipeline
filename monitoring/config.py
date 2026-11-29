@@ -76,6 +76,16 @@ DEFAULTS: dict = {
         # REPAIRING / RETRY_EXHAUSTED) inside the lookback stay visible.
         "completeness_max_age_hours": 26,
         "completeness_lookback_days": 8,
+        # Historical reconciliation rechecks: older store-days that recent, already
+        # synced Revel activity touched (a later payment, refund, deletion or ticket
+        # change) are re-evaluated with the SAME verdict and tolerance. Bounded:
+        # activity of the last N hours, days at most max_age old, at most
+        # max_dates_per_run breakdowns per (hourly) reconciliation run.
+        "historical_recheck_enabled": True,
+        "historical_activity_window_hours": 72,
+        "historical_max_age_days": 35,
+        "historical_max_dates_per_run": 4,
+        "historical_backlog_warn_hours": 24,
         # A store-day failing on payment timing (payments dated another day) is
         # not corruption; it is reported, but not pushed as an alert.
         "payment_timing_severity": "WARNING",

@@ -828,8 +828,10 @@ for dp, _, fs in os.walk(os.path.join(ROOT, "monitoring")):
                         if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(
                                 node.func, "id", None)) == "monitor_connection":
                             callers.append(f"{f}:{fn.name}")
-check("monitor_connection is used only by revel.reconciliation", callers == ["revel.py:reconciliation"],
-      callers)
+# historical_rechecks is called only from reconciliation and evaluates the SAME
+# chat_sql verdict for older store-days touched by later activity (PR: historical rechecks)
+check("monitor_connection is used only by revel.reconciliation (and its historical rechecks)",
+      sorted(callers) == ["revel.py:historical_rechecks", "revel.py:reconciliation"], callers)
 chat_src = open(os.path.join(ROOT, "chat_sql.py")).read()
 check("chat_sql unchanged: tolerance ±0.5%, _ro_conn still the analytics role",
       "RECON_TOLERANCE_PCT = 0.5 " in chat_src and 'user=os.environ["DB_RO_USER"]' in chat_src)

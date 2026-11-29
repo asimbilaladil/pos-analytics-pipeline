@@ -69,6 +69,7 @@ check, so the swap cannot happen in AI Chat's process. A test asserts this. The 
 |---|---|---|---|
 | Revel POS | `sync_state` (orders_v2 / payments_v2 per store) | `revel.freshness`: last success > 26h, or status not success | every 15 min |
 | Revel POS | `chat_sql.revel_store_breakdown(D)`: orders vs payments, ±0.5% | `revel.reconciliation` per store and network, last 3 days | D+1 09:45 (after the 09:00 sync); hourly |
+| Revel POS | `v_monitor_revel_financial_activity` (migration 68: store, activity type, order and payment business dates, created/updated/ingested timestamps only; no ids, amounts, tenders or users; no grant on `payments_v2`) + `sync_state` | `revel.reconciliation` **historical rechecks** (see below): older store-days that recent, already-synced activity touched (prepaid payment, refund, deleted payment, ticket change, midnight crossing), re-judged by the same `chat_sql` verdict; `historical_recheck` selection / rechecks / backlog = WARNING | hourly with the reconciliation run; deferred until D+1 09:45 |
 | Revel POS | `v_monitor_revel_completeness` (migration 67: status/counts view over the PR #51 `revel_completeness_sweeps`; the monitor has no grant on the table, and the view exposes no raw `error`, `details` JSON or id arrays, only an allowlisted `reason_code` derived from the status, explained with static text) | `revel.completeness`: latest sweep per store; PARTIAL / SOURCE_INCOMPLETE = WARNING, NEEDS_REVIEW / BLOCKED / RETRY_EXHAUSTED = HIGH; VERIFIED (or REPAIRED and verified) = OK; no / stale (> 26 h) / in-progress / skipped sweep = NOT VERIFIED (PENDING, no incident) | every 15 min |
 | HME | `hme_ingest_run` (network runs), `v_hme_store_day_trust_llm`, `hme_store_ingest_result` | `hme.days`: day reconciliation plus the 11 VERIFIED stores, last 7 days | settling after D+1 06:30; final after D+1 10:45 (post-retry) |
 | R365 ops | `v_r365_completeness_llm`, `r365_store_daily`, `r365_ingest_run` | `r365.weekly`: week and per-store 7-day coverage, last 3 weeks | Thu 21:30 for the week ending Wed |
@@ -178,6 +179,64 @@ GRANT SELECT (hme_store_number, business_date, run_id, total_orders, total_cars)
 Without the grant, no repair can be proven (the day stays FAILED with
 "stored HME figures not readable by the monitor") and every other verdict is
 unaffected.
+
+### Revel historical reconciliation rechecks
+
+The regular pass judges the last `revel.lookback_days` (3) closed days, plus every
+day with an open Revel incident (up to `recheck_open_max_days`, 35). A payment,
+refund, void or ticket change recorded **later** can change an **older** day
+(2026-11-25: refunds at one store against tickets from 11-04..11-22 made three
+older days fail with no incident). After the regular pass, each hourly run:
+
+1. Reads `v_monitor_revel_financial_activity` for rows created or updated in the
+   last `historical_activity_window_hours` (72), grouped by store, activity type,
+   order business date and payment business date (Chicago dates, the same rules
+   as `v_orders_classified` / `v_payments_daily_v2`). Index scans only; about
+   40 ms in production.
+2. Candidates are the store-days named by an order date **or** a payment date,
+   between today − `historical_max_age_days` (35) and the day before the regular
+   window, that the regular pass does not already cover.
+3. A candidate is **pending** when the activity reached our database (later of
+   the source timestamps and `ingested_at`) after the store-day's last
+   reconciliation result, or it was never checked. Evaluated once per new piece of
+   evidence: repeat runs do nothing.
+4. Stores whose `orders_v2` or `payments_v2` sync is failing or older than
+   `sync_max_age_hours` are **not** judged; they are recorded as `skipped_sync`
+   and stay pending.
+5. Dates are taken most-recent-activity first, at most
+   `historical_max_dates_per_run` (4, about 6 s each) per run. The rest is the
+   backlog for the next run.
+6. Each selected date gets one `chat_sql.revel_store_breakdown` call, on the
+   monitor session, as in the regular pass. Results are emitted **only** for the
+   triggered stores, with the same categories, severities and ±0.5% tolerance.
+   There is no network roll-up for historical days. Evidence gains
+   `historical_recheck` (activity type, the two business dates, count, time) and
+   `accounting_review_required` (true on FAIL).
+
+Nothing is accepted, netted across days or resolved by this pass. A failing day
+opens a **new** incident. Days with an open incident stay with the regular
+re-check. An incident resolves only when its own store-day passes.
+
+Network results under `revel:historical_recheck::` (all WARNING):
+
+| qualifier | FAIL when | Clears when |
+|---|---|---|
+| `selection` | The activity query failed (view missing, grant missing, connection). Fail closed: no older day is judged. | The next selection succeeds |
+| `rechecks` | One or more selected dates failed (date + error class only). They stay pending and are retried next run. | A run completes every selected date |
+| `backlog` | Pending dates whose evidence is older than `historical_backlog_warn_hours` (24). The backlog is PENDING (no incident) while younger. | The backlog drains |
+
+`source_status["revel_historical"]` holds the last run's range, limits, and each
+re-checked date with store, state, category, incident (`new` / `existing` /
+`none`), review flag, trigger types and dates, and `last_activity_at`. It also
+holds the backlog dates, failed dates and `skipped_sync`. Until D+1 09:45
+(`ready_after_local`) the pass is deferred and writes no result, so it never
+judges a day while the daily sync may be writing. Set
+`revel.historical_recheck_enabled = false` to return exactly to the old behaviour.
+
+Known bound: a row whose Revel `created_date` and `updated_date` are both older
+than the activity window, but which reached our database only now (a late
+repair), is not discovered. Widening the window is a config change;
+`ingested_at` has no index.
 
 Open HME incidents older than `hme.lookback_days` are re-checked by the same
 verdict code, up to `hme.recheck_open_max_days` (35), so they can resolve on

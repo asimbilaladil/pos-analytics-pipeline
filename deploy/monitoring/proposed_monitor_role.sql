@@ -51,4 +51,9 @@ GRANT SELECT (id, asked_at, error, steps) ON chat_query_log TO laynes_monitor;
 -- timestamps. No grant on revel_completeness_sweeps itself (no id arrays, no
 -- details JSON). Migration 67 applies this same grant in production.
 GRANT SELECT ON v_monitor_revel_completeness TO laynes_monitor;
+-- Historical reconciliation rechecks: the narrow VIEW from
+-- migrations/68_monitor_revel_financial_activity_view.sql only -- store, activity
+-- type, business dates and timestamps. No grant on payments_v2 (no ids, amounts,
+-- tenders or users). Migration 68 applies this same grant in production.
+GRANT SELECT ON v_monitor_revel_financial_activity TO laynes_monitor;
 COMMIT;
