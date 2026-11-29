@@ -171,6 +171,11 @@ DEFAULTS: dict = {
         "disk_warn_pct": 85,
         "disk_critical_pct": 93,
         "mem_available_min_mb": 300,
+        # Mounts that must be present, e.g. the backup Volume (empty = not checked):
+        # [{"path": "/var/backups/laynes", "uuid": "<fs uuid>", "root": "/laynes-backups",
+        #   "label": "Backup volume"}]. Checked every health pass (5 min).
+        "required_mounts": [],
+        "mount_severity": "HIGH",
         # No scheduled database backup was found on the host (2026-11-25). Point
         # this at the backup location once one exists.
         "backup_globs": ["/root/deploy-backups/*/*.dump", "/var/backups/laynes/*.dump"],
@@ -263,6 +268,13 @@ def _validate_closures(cfg: dict) -> None:
 def validate(cfg: dict) -> None:
     from .model import SEVERITIES
     _validate_closures(cfg)
+    for m in cfg["infra"].get("required_mounts") or []:
+        if not isinstance(m, dict) or not str(m.get("path", "")).startswith("/"):
+            raise ValueError(f"infra.required_mounts: each entry needs an absolute path: {m!r}")
+        if m.get("severity", cfg["infra"]["mount_severity"]) not in SEVERITIES:
+            raise ValueError(f"infra.required_mounts: bad severity in {m!r}")
+    if cfg["infra"]["mount_severity"] not in SEVERITIES:
+        raise ValueError("infra.mount_severity must be a severity")
     for section, key in (("revel", "ready_after_local"), ("hme", "morning_ready_local"),
                          ("hme", "retry_ready_local"), ("r365", "week_ready_local")):
         parse_hhmm(cfg[section][key])

@@ -45,7 +45,7 @@ class Context:
                  pg_connect=None, http=None, systemctl=None, disk_usage=None,
                  mem_available_mb=None, newest_backup=None, cert_expiry=None,
                  backup_format=None, read_status_json=None, read_status_jsons=None,
-                 file_size=None):
+                 file_size=None, mountinfo=None, uuid_device=None):
         self.cfg, self.store, self.now, self.tier = cfg, store, now, tier
         self._pg_connect = pg_connect or (lambda: pg.connect(cfg))
         # A SEPARATE, fresh monitor session for code that manages its own
@@ -63,6 +63,8 @@ class Context:
         self.read_status_json = read_status_json or infra_checks.read_status_json
         self.read_status_jsons = read_status_jsons or infra_checks.read_status_jsons
         self.file_size = file_size or infra_checks.file_size
+        self.mountinfo = mountinfo or infra_checks.read_mountinfo
+        self.uuid_device = uuid_device or infra_checks.uuid_device
         self.source_updates: dict[str, tuple] = {}
 
     def pg(self):
