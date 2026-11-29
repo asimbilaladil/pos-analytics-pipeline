@@ -9,9 +9,17 @@ visible in the API later WITHOUT its updated_date moving. Production evidence
 (2026-11-29 audit): Ella payment 11433668 (created/updated 2026-11-22 13:43 CT)
 was absent from the Payment responses of the 11-23, 11-24 and 11-25 runs, whose
 updated_date windows all covered it, and its order 19498515 was returned three
-times as open with $18.06 due. Later Revel showed the payment and the order
-closed, with neither updated_date changed, so no future updated_date window
-could ever fetch them. The ±0.5% reconciliation tolerance hid the gap.
+times as open with its full total due. Later Revel showed the payment and the
+order closed, with neither updated_date changed, so no future updated_date
+window could ever fetch them. The ±0.5% reconciliation tolerance hid the gap.
+(Recovered in production 2026-11-29 with the existing one-store/one-day
+backfill tools; a full 7-day x 12-store re-comparison then matched exactly.)
+
+Fields compared are only the ones reconciliation depends on. Revel also
+re-points anonymous orders' `customer` to a new generic customer record
+every day without moving updated_date (seen in raw archives 11-23..11-29);
+comparing `customer` would "repair" hundreds of orders per run, so it is
+deliberately not compared.
 
 What it does (per establishment, after the regular sync):
   1. Fetch Orders and Payments by created_date for the trailing
