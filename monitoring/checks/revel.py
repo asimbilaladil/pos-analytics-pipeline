@@ -180,7 +180,7 @@ SELECT sweep_id, run_id, establishment_id, window_start, window_end, status, sta
        finished_at, updated_at, attempts, source_orders, local_orders, source_payments,
        local_payments, orders_missing, orders_stale, payments_missing, payments_stale,
        orders_repaired, payments_repaired, pending_dependents, unresolved_payments,
-       local_only_rows, has_verification_evidence, error
+       local_only_rows, has_verification_evidence, reason_code
 FROM v_monitor_revel_completeness
 WHERE started_at >= %(since)s
 ORDER BY establishment_id, started_at DESC, sweep_id DESC
@@ -197,11 +197,45 @@ _SWEEP_MAP = {
     "BLOCKED_MASS_DIFFERENCE": ("NEEDS_REVIEW", FAIL, HIGH, "completeness_blocked"),
     "RETRY_EXHAUSTED": ("RETRY_EXHAUSTED", FAIL, HIGH, "completeness_retry_exhausted"),
 }
-_NOT_VERIFIED_REASON = {
-    "RUNNING": "sweep in progress", "SKIPPED_PRIMARY_FAILED": "skipped: the regular sync failed",
-    "SKIPPED_LOCKED": "skipped: another sweep held the lock",
-    "ABANDONED": "the sweep process ended before writing",
+# Operator-facing explanations: STATIC, reviewed text keyed by the allowlisted
+# reason_code the view derives from the persisted status. The raw sweep `error`
+# (which can quote order/payment ids, source responses or database messages) is
+# never read by the monitor: the view does not expose it. Only integer counts from
+# the view are ever added to these sentences.
+REASON_TEXT = {
+    "REPAIR_NOT_VERIFIED": "Records were repaired but the repair is not fully verified yet (dependent "
+                           "items/history or the Revel re-check are outstanding); the next scheduled sync "
+                           "retries automatically.",
+    "SOURCE_INCOMPLETE": "Revel's response could not be proven complete, so the sweep wrote nothing; "
+                         "the regular sync is unaffected.",
+    "NEEDS_REVIEW": "The sweep found differences it must not change automatically; manual "
+                    "investigation is required.",
+    "MASS_DIFFERENCE": "More differences than the safety threshold; nothing was written.",
+    "RETRY_EXHAUSTED": "Automatic retries are exhausted; an operator must review the repair.",
+    "SYNC_SKIPPED": "Skipped because the regular sync of this store failed in that run.",
+    "SWEEP_LOCKED": "Skipped because another sweep of this store was running.",
+    "SWEEP_INTERRUPTED": "The sweep process ended before writing anything.",
+    "IN_PROGRESS": "Sweep in progress.",
+    "NOT_VERIFIED": "No valid current completeness evidence.",
 }
+REASON_CODES = frozenset(REASON_TEXT) | {"VERIFIED"}
+
+
+def _reason(row: dict) -> str:
+    code = row.get("reason_code")
+    text = REASON_TEXT.get(code if code in REASON_CODES else "NOT_VERIFIED", REASON_TEXT["NOT_VERIFIED"])
+    counts = []
+    if code in ("NEEDS_REVIEW", "MASS_DIFFERENCE", "REPAIR_NOT_VERIFIED", "RETRY_EXHAUSTED"):
+        n = lambda k: int(row.get(k) or 0)  # noqa: E731
+        if n("unresolved_payments"):
+            counts.append(f"{n('unresolved_payments')} payment(s) whose order could not be resolved")
+        if n("local_only_rows"):
+            counts.append(f"{n('local_only_rows')} local row(s) not in the source window")
+        if n("pending_dependents"):
+            counts.append(f"{n('pending_dependents')} repaired order(s) awaiting verification")
+    return text + (f" ({'; '.join(counts)})" if counts else "")
+
+
 # Worst first, for combining the latest sweep with older unresolved ones.
 COMPLETENESS_RANK = {"RETRY_EXHAUSTED": 7, "NEEDS_REVIEW": 6, "PARTIAL": 5, "SOURCE_INCOMPLETE": 4,
                      "NOT_VERIFIED": 3, "REPAIRED_VERIFIED": 1, "VERIFIED": 0}
@@ -209,20 +243,20 @@ IN_PROGRESS_GRACE = timedelta(hours=2)    # a REPAIRING/RUNNING row this young =
 
 
 def _classify_sweep(row: dict, now, latest: bool) -> tuple[str, str | None]:
-    """(display status, reason) for one persisted sweep row."""
+    """(display status, static reason) for one persisted sweep row."""
     st = row["status"]
     young = row["updated_at"] is not None and now - row["updated_at"] < IN_PROGRESS_GRACE
     if st in ("RUNNING", "REPAIRING") and latest and young:
-        return "NOT_VERIFIED", "sweep in progress"
+        return "NOT_VERIFIED", REASON_TEXT["IN_PROGRESS"]
     if st == "VERIFIED":
         if (row["orders_repaired"] or 0) + (row["payments_repaired"] or 0) == 0:
             return "VERIFIED", None
         if row["has_verification_evidence"]:
             return "REPAIRED_VERIFIED", None
-        return "NOT_VERIFIED", "repairs recorded without verification evidence"
+        return "NOT_VERIFIED", "Repairs were recorded without verification evidence."
     if st in _SWEEP_MAP:
-        return _SWEEP_MAP[st][0], (row["error"] or st.lower().replace("_", " "))
-    return "NOT_VERIFIED", _NOT_VERIFIED_REASON.get(st, f"sweep status {st}")
+        return _SWEEP_MAP[st][0], _reason(row)
+    return "NOT_VERIFIED", _reason(row)
 
 
 def completeness(ctx) -> list[CheckResult]:
@@ -239,11 +273,12 @@ def completeness(ctx) -> list[CheckResult]:
         sweeps = rows(ctx.pg(), _COMPLETENESS_SQL,
                       {"since": ctx.now - timedelta(days=cfg["completeness_lookback_days"])})
         available, why_unavailable = True, None
-    except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege) as e:
+    except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege):
         # Migration 67 / the monitor grant not applied: say so, never claim VERIFIED.
+        # A fixed sentence -- the database message is never recorded.
         ctx.pg().rollback()
         sweeps, available = [], False
-        why_unavailable = f"completeness evidence unavailable ({type(e).__name__})"
+        why_unavailable = "Completeness evidence unavailable (view or monitor grant missing)."
     by_store: dict[int, list] = {}
     for r in sweeps:
         by_store.setdefault(r["establishment_id"], []).append(r)
@@ -285,7 +320,7 @@ def _store_completeness(hist: list, now, max_age, available: bool, why_unavailab
     if not available:
         return {"status": "NOT_VERIFIED", "reason": why_unavailable}
     if not hist:
-        return {"status": "NOT_VERIFIED", "reason": "no completeness sweep recorded"}
+        return {"status": "NOT_VERIFIED", "reason": "No completeness sweep recorded."}
     latest = hist[0]
     status, reason = _classify_sweep(latest, now, latest=True)
     started = latest["started_at"]
@@ -293,7 +328,7 @@ def _store_completeness(hist: list, now, max_age, available: bool, why_unavailab
         # Old evidence never stands in for today's verification. (A failure state
         # stays visible however old it is: it is still unresolved.)
         hours = int((now - started).total_seconds() // 3600)
-        status, reason = "NOT_VERIFIED", f"last sweep {hours} h ago ({latest['status']}): stale"
+        status, reason = "NOT_VERIFIED", f"Last sweep {hours} h ago: stale, not current evidence."
     # Older sweeps of this store that are still unresolved stay visible: a newer
     # VERIFIED run does not verify an earlier partial repair.
     older = []
@@ -303,10 +338,11 @@ def _store_completeness(hist: list, now, max_age, available: bool, why_unavailab
             older.append({"sweep_id": r["sweep_id"], "run_id": r["run_id"], "status": st,
                           "started_at": _iso(r["started_at"]), "reason": why})
             if COMPLETENESS_RANK[st] > COMPLETENESS_RANK[status]:
-                status, reason = st, f"earlier sweep {r['run_id']}: {why}"
+                status, reason = st, f"Earlier sweep {r['run_id']}: {why}"
     verified = [r for r in hist if r["status"] == "VERIFIED"]
     return {
         "status": status, "reason": reason, "raw_status": latest["status"],
+        "reason_code": latest.get("reason_code"),
         "sweep_id": latest["sweep_id"], "run_id": latest["run_id"],
         "window_start": _iso(latest["window_start"]), "window_end": _iso(latest["window_end"]),
         "started_at": _iso(latest["started_at"]), "finished_at": _iso(latest["finished_at"]),

@@ -112,9 +112,13 @@ def completeness(est):
         return {**base, "status": "REPAIRED_VERIFIED", "orders_repaired": 5, "payments_repaired": 1}
     if est == 15:
         return {**base, "status": "PARTIAL", "raw_status": "PARTIAL", "pending_repairs": 2,
-                "reason": "items: HTTP 502 fetching OrderItems", "last_verified_at": "2026-11-28T15:16:00+00:00"}
+                "reason_code": "REPAIR_NOT_VERIFIED",
+                "reason": "Records were repaired but the repair is not fully verified yet (dependent items/history "
+                          "or the Revel re-check are outstanding); the next scheduled sync retries automatically. "
+                          "(2 repaired order(s) awaiting verification)",
+                "last_verified_at": "2026-11-28T15:16:00+00:00"}
     if est == 54:
-        return {"status": "NOT_VERIFIED", "reason": "no completeness sweep recorded"}
+        return {"status": "NOT_VERIFIED", "reason": "No completeness sweep recorded."}
     return {**base, "status": "VERIFIED"}
 
 
@@ -292,7 +296,8 @@ async def main():
         check("Shepherd detail: last successful + last attempted sync, sweep window, run id, last verified",
               all(k in d for k in ("Last successful", "Last attempted", "Window", "20261129T174018Z", "Last verified")), d[:400])
         check("Shepherd detail: repaired counts, pending repairs 2, reason shown",
-              "0 orders · 0 payments" in d and "Pending repairs\n2" in d and "HTTP 502" in d, d[:500])
+              "0 orders · 0 payments" in d and "Pending repairs\n2" in d and "not fully verified" in d
+              and "2 repaired order(s) awaiting verification" in d, d[:500])
         check("Shepherd detail: financial status and both payment-timing incidents with severity",
               "PAYMENT TIMING REVIEW" in d and await p.locator("[data-testid=revel-incidents-15] [data-incident]").count() == 2)
         check("toggle reports aria-expanded", await p.locator("[data-testid=revel-toggle-15]").get_attribute("aria-expanded") == "true")

@@ -113,7 +113,14 @@ dashboard shows the message; it never renders an empty all-clear.
   (per-store `stores_sync` in the Revel source status). A reconciliation incident never
   changes it. A stale monitor check gives UNKNOWN, never HEALTHY.
 - **Completeness** comes only from the persisted sweep verdicts recorded by
-  `revel.completeness`. Absent, unavailable, or older than `completeness_max_age_hours`
+  `revel.completeness`. Its `reason` is a **static, reviewed sentence** chosen by the
+  view's allowlisted `reason_code`, which is derived from the status only. At most it
+  adds integer counts (unresolved payments, local-only rows, repairs awaiting
+  verification). The raw sweep `error` and `details` (which can quote order/payment ids,
+  source responses or database messages) are not exposed by the view and never reach
+  the monitor, its incidents, notifications or this API; operators read them in
+  `revel_completeness_sweeps` with their own access. Store ids, sweep run ids,
+  timestamps and aggregate counts remain. Absent, unavailable, or older than `completeness_max_age_hours`
   (26 h) is NOT_VERIFIED. A newer VERIFIED run does not verify an earlier PARTIAL repair.
   A successful regular sync is never used as completeness evidence.
 - **Financial** is the worst open `sales_reconciliation` / `network_reconciliation` incident,

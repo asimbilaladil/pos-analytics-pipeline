@@ -225,11 +225,24 @@ def row(status, hours=1, **kw):
                 source_orders=10, local_orders=10, source_payments=5, local_payments=5, orders_missing=0,
                 orders_stale=0, payments_missing=0, payments_stale=0, orders_repaired=0, payments_repaired=0,
                 pending_dependents=0, unresolved_payments=0, local_only_rows=0,
-                has_verification_evidence=False, error=None)
+                has_verification_evidence=False)
+    base["reason_code"] = VIEW_REASON.get(status, "NOT_VERIFIED")   # exactly what migration 67 derives
     base.update(kw)
     return base
 
 
+# migration 67's CASE: reason_code comes from the persisted status only
+VIEW_REASON = {"VERIFIED": "VERIFIED", "PARTIAL": "REPAIR_NOT_VERIFIED", "REPAIRING": "REPAIR_NOT_VERIFIED",
+               "SOURCE_INCOMPLETE": "SOURCE_INCOMPLETE", "NEEDS_REVIEW": "NEEDS_REVIEW",
+               "BLOCKED_MASS_DIFFERENCE": "MASS_DIFFERENCE", "RETRY_EXHAUSTED": "RETRY_EXHAUSTED",
+               "SKIPPED_PRIMARY_FAILED": "SYNC_SKIPPED", "SKIPPED_LOCKED": "SWEEP_LOCKED",
+               "ABANDONED": "SWEEP_INTERRUPTED", "RUNNING": "IN_PROGRESS"}
+mig67 = open("migrations/67_monitor_revel_completeness_view.sql").read()
+check("migration 67 has no `error` column and derives reason_code from status (same map as this test)",
+      "s.error" not in mig67 and "AS reason_code" in mig67
+      and all(f"WHEN '{k}'" in mig67 and f"THEN '{v}'" in mig67 for k, v in VIEW_REASON.items()))
+check("every reason_code the view can emit has a static explanation in the monitor",
+      set(VIEW_REASON.values()) | {"NOT_VERIFIED"} <= R.REASON_CODES)
 mx = timedelta(hours=26)
 sc = lambda h: R._store_completeness(h, NOW, mx, True, None)  # noqa: E731
 check("VERIFIED, nothing repaired -> VERIFIED", sc([row("VERIFIED")])["status"] == "VERIFIED")
@@ -241,23 +254,23 @@ for st, want in (("PARTIAL", "PARTIAL"), ("NEEDS_REVIEW", "NEEDS_REVIEW"), ("RET
                  ("SOURCE_INCOMPLETE", "SOURCE_INCOMPLETE"), ("BLOCKED_MASS_DIFFERENCE", "NEEDS_REVIEW"),
                  ("SKIPPED_PRIMARY_FAILED", "NOT_VERIFIED"), ("SKIPPED_LOCKED", "NOT_VERIFIED"),
                  ("ABANDONED", "NOT_VERIFIED")):
-    check(f"{st} -> {want}", sc([row(st, error="x")])["status"] == want)
+    check(f"{st} -> {want}", sc([row(st)])["status"] == want)
 check("REPAIRING older than 2 h (process died) -> PARTIAL", sc([row("REPAIRING", hours=3)])["status"] == "PARTIAL")
 check("REPAIRING / RUNNING during a live run -> NOT VERIFIED (in progress), no alert flapping",
       sc([row("REPAIRING", hours=0.1)])["status"] == "NOT_VERIFIED" and
-      sc([row("RUNNING", hours=0.1)])["reason"] == "sweep in progress")
+      sc([row("RUNNING", hours=0.1)])["reason"] == "Sweep in progress.")
 check("no rows -> NOT VERIFIED (no completeness sweep recorded)", sc([])["status"] == "NOT_VERIFIED")
 check("latest VERIFIED but 30 h old -> NOT VERIFIED (stale)", sc([row("VERIFIED", hours=30)])["status"] == "NOT_VERIFIED")
 check("an old PARTIAL stays PARTIAL (failures never age into 'not verified')",
       sc([row("PARTIAL", hours=60)])["status"] == "PARTIAL")
-both = sc([row("VERIFIED", sweep_id=2, run_id="r2"), row("PARTIAL", hours=25, sweep_id=1, run_id="r1", error="items")])
+both = sc([row("VERIFIED", sweep_id=2, run_id="r2"), row("PARTIAL", hours=25, sweep_id=1, run_id="r1")])
 check("a newer VERIFIED run does not verify an earlier PARTIAL repair -> PARTIAL, earlier sweep listed",
       both["status"] == "PARTIAL" and both["older_unresolved"][0]["run_id"] == "r1", both)
 ex = sc([row("VERIFIED", sweep_id=2), row("RETRY_EXHAUSTED", hours=48, sweep_id=1)])
 check("an earlier RETRY_EXHAUSTED inside the lookback stays visible", ex["status"] == "RETRY_EXHAUSTED")
 check("unavailable evidence -> NOT VERIFIED with the reason",
-      R._store_completeness([], NOW, mx, False, "completeness evidence unavailable (UndefinedTable)")["reason"]
-      .startswith("completeness evidence unavailable"))
+      R._store_completeness([], NOW, mx, False, "Completeness evidence unavailable (view or monitor grant missing).")["reason"]
+      .startswith("Completeness evidence unavailable"))
 
 print("revel.completeness check (fake database)")
 
@@ -290,7 +303,7 @@ def fake_rows(conn, sql, params=None):
 
 R.rows = fake_rows
 c = Ctx([dict(row("VERIFIED"), establishment_id=k) for k in STORES if k != 15] +
-        [dict(row("PARTIAL", error="items: HTTP 502"), establishment_id=15)])
+        [dict(row("PARTIAL"), establishment_id=15)])
 out = {r.store_id: r for r in R.completeness(c)}
 check("12 results, one per active store", len(out) == 12)
 check("VERIFIED -> OK (resolves an earlier completeness incident)", out[7].state == "OK")
@@ -302,8 +315,30 @@ c2 = Ctx([], fail=psycopg2.errors.UndefinedTable)
 out2 = R.completeness(c2)
 check("view missing: no crash, every store PENDING (no verdict, no incident), marked unavailable",
       all(r.state == "PENDING" for r in out2) and c2.updates["revel_completeness"][1]["available"] is False)
-c3 = Ctx([dict(row("NEEDS_REVIEW", error="2 local orders not in the source window"), establishment_id=k) for k in STORES])
+c3 = Ctx([dict(row("NEEDS_REVIEW", local_only_rows=2), establishment_id=k) for k in STORES])
 check("NEEDS_REVIEW -> HIGH incident", all(r.severity == "HIGH" and r.state == "FAIL" for r in R.completeness(c3)))
+# Security: even if a row carried raw error text (it cannot: the view has no such column),
+# the monitor never reads it -- only the allowlisted reason_code and integer counts.
+LEAK = "payment 11433668 order 19498515 psycopg2.errors.UniqueViolation password=FAKE-pw Authorization: Bearer FAKE-tok"
+c4 = Ctx([dict(row(st), establishment_id=k, error=LEAK, details=LEAK, unresolved_payments=1)
+          for k, st in zip(STORES, ["PARTIAL", "SOURCE_INCOMPLETE", "NEEDS_REVIEW", "RETRY_EXHAUSTED",
+                                    "BLOCKED_MASS_DIFFERENCE", "VERIFIED"] * 2)])
+out4 = R.completeness(c4)
+blob = json.dumps([r.__dict__ for r in out4], default=str) + json.dumps(c4.updates, default=str)
+check("raw error/details text in a row never reaches results, incidents or source_status",
+      not any(x in blob for x in ("11433668", "19498515", "UniqueViolation", "FAKE-pw", "FAKE-tok")), blob[:200])
+check("unknown reason_code -> the generic NOT VERIFIED sentence (no free text)",
+      R._reason({"reason_code": "SOMETHING_NEW"}) == R.REASON_TEXT["NOT_VERIFIED"])
+check("PARTIAL / SOURCE_INCOMPLETE explanations are useful", "not fully verified" in R._reason(row("PARTIAL"))
+      and "could not be proven complete" in R._reason(row("SOURCE_INCOMPLETE")))
+check("NEEDS_REVIEW and RETRY_EXHAUSTED stay HIGH, BLOCKED HIGH with its own category",
+      {r.store_id: (r.severity, r.category) for r in out4 if r.state == "FAIL"}
+      == {6: ("WARNING", "completeness_partial"), 7: ("WARNING", "completeness_source_incomplete"),
+          14: ("HIGH", "completeness_needs_review"), 15: ("HIGH", "completeness_retry_exhausted"),
+          20: ("HIGH", "completeness_blocked"), 26: ("WARNING", "completeness_partial"),
+          32: ("WARNING", "completeness_source_incomplete"), 36: ("HIGH", "completeness_needs_review"),
+          40: ("HIGH", "completeness_retry_exhausted"), 48: ("HIGH", "completeness_blocked")},
+      {r.store_id: (r.severity, r.category) for r in out4 if r.state == "FAIL"})
 check("revel.completeness registered in the data tier, source revel, reads PostgreSQL",
       any(s_.name == "revel.completeness" and s_.tiers == ("data",) and s_.needs_pg and s_.source == "revel"
           for s_ in registry()))
