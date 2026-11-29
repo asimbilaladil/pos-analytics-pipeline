@@ -77,7 +77,8 @@ CREATE TABLE sync_state (establishment_id int, resource text, last_success_at ti
                          window_end timestamptz, status text);
 CREATE TABLE orders_v2 (id bigint PRIMARY KEY, establishment_id int, created_date timestamptz);
 CREATE TABLE v_orders_classified (id bigint, establishment_id int, txn_class text,
-    final_total numeric, item_count int, business_date date, closed bool);
+    final_total numeric, item_count int, business_date date, closed bool,
+    created_date timestamptz, pickup_time timestamptz);
 CREATE TABLE v_payments_daily_v2 (establishment_id int, business_date date, payment_amount numeric);
 CREATE TABLE v_order_payment_summary (order_id bigint, establishment_id int,
                                       payment_amount_total numeric);
@@ -85,7 +86,10 @@ CREATE TABLE v_labor_daily_context (establishment_id int, business_date date, la
                                     open_shift_count int, missing_wage_shift_count int);
 CREATE TABLE hme_ingest_run (run_id bigint, business_date date, attempt int, status text,
     reconciliation_ok bool, reconciliation_detail jsonb, store_count int, verified_store_count int,
-    started_at timestamptz, finished_at timestamptz, loader_version text, store_scope text[]);
+    started_at timestamptz, finished_at timestamptz, loader_version text, store_scope text[],
+    freshness_ok bool, tenant_scope_ok bool);
+CREATE TABLE hme_store_daily (hme_store_number text, business_date date, run_id bigint,
+    total_orders int, total_cars int);
 CREATE TABLE hme_store_mapping (hme_store_number text, revel_establishment_id bigint,
                                 mapping_status text, active bool);
 CREATE TABLE v_hme_store_day_trust_llm (establishment_id int, business_date date, trust_status text,

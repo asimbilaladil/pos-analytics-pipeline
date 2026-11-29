@@ -108,29 +108,79 @@ no labour shift **started** that day (only carry-over hours from shifts that
 began the night before); and the date-filtered HME report returned no rows for
 the store, while the other stores returned theirs with the date filter verified.
 
-Once a manager confirms, record it per store and date in `/etc/laynes/monitor.toml`:
+Once a manager confirms, record it per store and date in `/etc/laynes/monitor.toml`.
+The key is the Revel establishment id; all three fields are required (a bare
+string is rejected by validation and ignored by the checks):
 
 ```toml
-[closures.store_days."2026-11-26"]
-26 = "Thanksgiving: closed -- confirmed by <manager>, <date>"
+[closures.store_days."2026-11-26".26]
+reason = "Thanksgiving: closed"
+confirmed_by = "<role / name of the manager who confirmed>"
+confirmed_at = "2026-11-29T09:00"        # YYYY-MM-DD or YYYY-MM-DDTHH:MM
 ```
 
-The key is the Revel establishment id. A closure accepts **only** a no-data
-verdict for exactly that store and date: Revel `no_data` and HME `no_data` or
-missing. A listed store that did trade still reports its real figures, and a
-reconciliation mismatch or payment-timing difference is never accepted. Use
+A record is an input, never a verdict. The store-day is `ACCEPTED` only when
+the sources also show a genuine absence (`monitoring/checks/closures.py`):
+
+| Gate | HME store-day | Revel store-day |
+|---|---|---|
+| Verdict that may be excused | `NO_DATA` (status FAILED), or no result at all in a network run that covered the day | `no_data` only |
+| Never excused | `NO_ACCESS`, `INGEST_ERROR`, `PARTIAL`, `RECONCILIATION_MISMATCH`, any non-`NO_DATA` result in ANY run for the store-day, no network run at all | `payment_timing`, `open_unpaid_tickets`, mismatch, stale data |
+| Revel synced past the date (a REAL order on a later business date) | required | required |
+| No REAL Revel order stamped at/after `closures.trading_cutoff_local` (04:00; `pickup_time`, else `created_date`) | required | required |
+| No stored HME row for the store-day (trust view, any status) | required | required |
+
+Orders before the cutoff are the previous night's tail (Pasadena 11-26: one order
+at 00:36) and are shown as evidence, not as trading. A VERIFIED HME store-day
+always reports its figures (`OK`, never `ACCEPTED`); if a closure is on file and
+Revel shows trading, it becomes WARNING `closure_contradicted` so the record is
+corrected. If the evidence query fails, nothing is accepted. The checks never
+write anything and never create zero-value HME rows. Use
 `revel.accepted_closed_dates` only when every store was closed.
 
 ### HME store-scoped repairs and aged-out incidents
 
-- A network run that failed only on per-store checks, which name the stores
-  that differed, counts as reconciled once every named store is VERIFIED again
-  after a store-scoped backfill (`hme_backfill.py --only-store`).
-- A failed network-total check, or an unmapped or still-unverified store,
-  keeps the day failed (fail closed).
-- Open HME incidents older than `hme.lookback_days` are re-checked by the same
-  verdict code, up to `hme.recheck_open_max_days` (35). They can then resolve
-  on evidence instead of staying OPEN forever.
+A network run whose reconciliation failed is reconciled by a store-scoped
+backfill (`hme_backfill.py --only-store`) only when the repair is **proven** for
+every failed check (`_repaired_stores` in `monitoring/checks/hme.py`):
+
+1. Every failed check is a per-store check (`trend_total_cars_matches_pa_total_orders_per_store`,
+   `goal_d_matches_pa_threshold`) that lists its stores, and its `observed`
+   count equals the number listed. A network-total or row-sum check, or any
+   unknown check, keeps the day FAILED.
+2. Each listed HME store number has exactly one active VERIFIED mapping.
+3. The failed network run itself recorded that store as failed (not SUCCESS/OK).
+4. A store-scoped run for the **same business date** whose scope contains the
+   **same HME store number** started **after** the failed network run finished,
+   and is `succeeded`, `reconciliation_ok`, `freshness_ok`, `tenant_scope_ok`,
+   with every check passing, including each originally failed check without
+   naming the store.
+5. That run's own result for the store is SUCCESS/OK for the same establishment.
+6. The figures now stored in `hme_store_daily` were written by that run and
+   satisfy the failed condition (Trend cars = PA orders).
+7. No later result for the store-day, from any run, is anything but SUCCESS/OK.
+8. The store-day is VERIFIED in `v_hme_store_day_trust_llm`.
+
+The day then reports `OK` "reconciled after store-scoped repair", with
+`repaired_hme_stores = {store: run_id}` in its evidence. Otherwise the reason it
+was not accepted is in `scoped_repair_not_accepted`. Original failed runs and
+their audit rows are never changed; a failed dry-run audit row neither helps nor
+blocks.
+
+Step 6 needs the monitor role to read four columns of `hme_store_daily`:
+
+```sql
+GRANT SELECT (hme_store_number, business_date, run_id, total_orders, total_cars)
+  ON hme_store_daily TO <monitor role>;
+```
+
+Without the grant, no repair can be proven (the day stays FAILED with
+"stored HME figures not readable by the monitor") and every other verdict is
+unaffected.
+
+Open HME incidents older than `hme.lookback_days` are re-checked by the same
+verdict code, up to `hme.recheck_open_max_days` (35), so they can resolve on
+evidence instead of staying OPEN forever.
 
 ## Monitor execution status
 

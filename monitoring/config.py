@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import os
 import tomllib
-from datetime import date, time
+from datetime import date, datetime, time
 from zoneinfo import ZoneInfo
 
 CHICAGO = ZoneInfo("America/Chicago")
@@ -98,11 +98,18 @@ DEFAULTS: dict = {
         "recheck_open_max_days": 35,
     },
     # Store-days CONFIRMED closed by the business (holiday, weather, remodel):
-    # {"YYYY-MM-DD": {"<establishment_id>": "reason -- who confirmed, when"}}.
-    # ONLY a no-data verdict for exactly that store and date is ACCEPTED (Revel
-    # no_data; HME no_data / missing). A store that did trade still reports its
-    # real data, and a reconciliation mismatch is never accepted by a closure.
-    "closures": {"store_days": {}},
+    #   [closures.store_days."YYYY-MM-DD".<establishment_id>]
+    #   reason = "...", confirmed_by = "<role/name>", confirmed_at = "YYYY-MM-DD[THH:MM]"
+    # A record is only an INPUT: a check ACCEPTS the store-day only when the
+    # source itself shows a genuine absence (HME NO_DATA / no result at all, no
+    # ingestion or access error, no mismatch, no positive HME figures, Revel
+    # synced past the date with no trading orders). See checks/closures.py.
+    "closures": {
+        "store_days": {},
+        # REAL Revel orders stamped (pickup_time, else created_date) before this
+        # Chicago time on D are the previous night's tail, not trading on D.
+        "trading_cutoff_local": "04:00",
+    },
     "r365": {
         # Weeks run Thursday-Wednesday; r365-weekly-ingest runs Thu 20:00 Chicago.
         "week_ready_local": "21:30",
@@ -241,14 +248,43 @@ def load(path: str | None = None, overrides: dict | None = None) -> dict:
     return cfg
 
 
-def closed_store_day(cfg: dict, establishment_id, business_date: str) -> str | None:
-    """The confirmed-closure reason for one store-day, or None."""
-    day = (cfg.get("closures") or {}).get("store_days", {}).get(str(business_date)) or {}
-    return day.get(str(establishment_id))
+CLOSURE_FIELDS = ("reason", "confirmed_by", "confirmed_at")
+
+
+def _parse_confirmed_at(v) -> bool:
+    try:
+        (datetime.fromisoformat if "T" in str(v) or " " in str(v) else date.fromisoformat)(str(v))
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def closure_record(cfg: dict, establishment_id, business_date: str) -> dict | None:
+    """The business-confirmed closure record for exactly one store-day, or None.
+
+    Only a COMPLETE record counts (reason, confirmed_by, confirmed_at): a bare
+    string or a partial table is not a business confirmation, so nothing is
+    excused by it even if validation were bypassed."""
+    sd = (cfg.get("closures") or {}).get("store_days") or {}
+    day = sd.get(str(business_date)) if isinstance(sd, dict) else None
+    rec = day.get(str(establishment_id)) if isinstance(day, dict) else None
+    if not isinstance(rec, dict):
+        return None
+    if any(not isinstance(rec.get(f), str) or not rec[f].strip() for f in CLOSURE_FIELDS):
+        return None
+    if not _parse_confirmed_at(rec["confirmed_at"]):
+        return None
+    return {f: rec[f].strip() for f in CLOSURE_FIELDS}
+
+
+def closure_label(rec: dict) -> str:
+    return f"{rec['reason']} (confirmed by {rec['confirmed_by']}, {rec['confirmed_at']})"
 
 
 def _validate_closures(cfg: dict) -> None:
-    sd = (cfg.get("closures") or {}).get("store_days", {})
+    cl = cfg.get("closures") or {}
+    parse_hhmm(cl.get("trading_cutoff_local", "04:00"))
+    sd = cl.get("store_days", {})
     if not isinstance(sd, dict):
         raise ValueError("closures.store_days must be a table of dates")
     for d, stores in sd.items():
@@ -257,12 +293,22 @@ def _validate_closures(cfg: dict) -> None:
         except (TypeError, ValueError):
             raise ValueError(f"closures.store_days: bad date {d!r}") from None
         if not isinstance(stores, dict) or not stores:
-            raise ValueError(f"closures.store_days.{d}: expected {{establishment_id = reason}}")
-        for est, reason in stores.items():
+            raise ValueError(f"closures.store_days.{d}: expected one table per establishment id")
+        for est, rec in stores.items():
+            where = f"closures.store_days.{d}.{est}"
             if not str(est).isdigit():
                 raise ValueError(f"closures.store_days.{d}: bad establishment id {est!r}")
-            if not isinstance(reason, str) or not reason.strip():
-                raise ValueError(f"closures.store_days.{d}.{est}: a reason (who confirmed) is required")
+            if not isinstance(rec, dict):
+                raise ValueError(f"{where}: expected {{reason, confirmed_by, confirmed_at}}, "
+                                 "not a bare string (a closure needs a business confirmation)")
+            for f in CLOSURE_FIELDS:
+                if not isinstance(rec.get(f), str) or not rec[f].strip():
+                    raise ValueError(f"{where}.{f} is required")
+            if not _parse_confirmed_at(rec["confirmed_at"]):
+                raise ValueError(f"{where}.confirmed_at: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM")
+            extra = set(rec) - set(CLOSURE_FIELDS)
+            if extra:
+                raise ValueError(f"{where}: unknown key(s) {sorted(extra)}")
 
 
 def validate(cfg: dict) -> None:
