@@ -72,7 +72,8 @@ t = table(ROOT_LINE, VOL_LINE, BIND_LINE)
 b = [e for e in t if e["mount_point"] == "/var/backups/laynes"][0]
 check("bind entry parsed: device, root subdirectory, fstype, source",
       b == {"dev": "8:16", "root": "/laynes-backups", "mount_point": "/var/backups/laynes",
-            "options": "rw,relatime", "fstype": "ext4", "source": "/dev/sdb"}, b)
+            "options": "rw,relatime", "fstype": "ext4", "source": "/dev/sdb",
+            "super_options": "rw,discard"}, b)
 esc = table("50 1 8:2 / /mnt/with\\040space rw - ext4 /dev/sda2 rw\n")
 check("octal escapes decoded (\\040 = space)", esc[0]["mount_point"] == "/mnt/with space", esc)
 check("optional fields before the separator tolerated",
@@ -107,6 +108,38 @@ check("no required_mounts configured -> no results (opt-in, nothing changes)",
       evaluate([ROOT_LINE], req=[]) == [])
 r = evaluate([ROOT_LINE], req=[{**REQ[0], "severity": "CRITICAL"}])
 check("per-mount severity override honoured", r[0].severity == "CRITICAL")
+
+print("2b. the monitor's sandbox must not decide read-only (production, 2026-11-29)")
+# Verbatim from inside a unit with ProtectSystem=strict: per-mount ro, filesystem rw.
+SANDBOX_LINE = ("415 382 8:16 /laynes-backups /var/backups/laynes ro,relatime shared:341 master:263 - "
+                "ext4 /dev/sdb rw,discard\n")
+with tempfile.TemporaryDirectory() as td:
+    host_p, self_p = os.path.join(td, "host"), os.path.join(td, "self")
+    open(host_p, "w").writelines([ROOT_LINE, VOL_LINE, BIND_LINE])
+    open(self_p, "w").writelines([ROOT_LINE, VOL_LINE, SANDBOX_LINE])
+    oh, os_ = infra.HOST_MOUNTINFO, infra.SELF_MOUNTINFO
+    try:
+        infra.HOST_MOUNTINFO, infra.SELF_MOUNTINFO = host_p, self_p
+        t = infra.read_mountinfo()
+        check("default table is the HOST's (PID 1), not the sandbox's",
+              [e for e in t if e["mount_point"] == "/var/backups/laynes"][-1]["options"] == "rw,relatime")
+        ctx = engine.Context(cfg(), Store(":memory:"), NOW, "health",
+                             uuid_device=lambda u: "8:16")      # default mountinfo reader
+        r = infra.mounts(ctx)
+        check("sandboxed monitor + host rw -> OK (the 11:55 false 'read-only' does not recur)",
+              r[0].state == OK, r)
+        infra.HOST_MOUNTINFO = os.path.join(td, "missing")
+        t = infra.read_mountinfo()
+        check("host table unreadable -> falls back to /proc/self",
+              [e for e in t if e["mount_point"] == "/var/backups/laynes"][-1]["options"] == "ro,relatime")
+    finally:
+        infra.HOST_MOUNTINFO, infra.SELF_MOUNTINFO = oh, os_
+r = evaluate([ROOT_LINE, VOL_LINE, BIND_LINE.replace("ext4 /dev/sdb rw,discard", "ext4 /dev/sdb ro,discard")])
+check("filesystem itself read-only (ext4 errors=remount-ro; super options ro) -> HIGH mount_read_only",
+      r[0].state == FAIL and r[0].category == "mount_read_only" and "filesystem ro" in r[0].actual, r)
+r = evaluate([ROOT_LINE, VOL_LINE, "144 46 8:16 /laynes-backups /var/backups/laynes rw - ext4 /dev/sdb\n"])
+check("mountinfo line without super options still parses (treated as unknown, mount opts decide)",
+      r[0].state == OK, r)
 
 print("3. wiring and config")
 spec = [s for s in registry() if s.name == "infra.mounts"]
