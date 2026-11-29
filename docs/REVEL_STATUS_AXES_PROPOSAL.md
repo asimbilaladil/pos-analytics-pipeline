@@ -1,0 +1,91 @@
+# Proposal: separate Revel integration health from business exceptions
+
+Status: **PROPOSAL. Review before any code.** Nothing here changes a verdict, a
+severity, the ±0.5% tolerance, or what AI Chat and MCP are allowed to serve.
+
+## Problem
+
+The dashboard derives a single state per source (`monitoring/summary.py`,
+`overview()`):
+
+- any open HIGH or CRITICAL incident makes the source **FAILED**;
+- any open WARNING makes it **DEGRADED**.
+
+For Revel, the open incidents on 2026-11-29 were:
+
+| Count | Incident type | What it means |
+|---:|---|---|
+| 8 | `payment_timing` (WARNING) | prepaid orders, midnight crossings, refunds of old tickets |
+| 1 | `open_unpaid_tickets` (WARNING) | one ticket still open in Revel |
+| 2 | `no_data` (HIGH) | two stores with no trading on Thanksgiving |
+
+The same day, a record-level audit compared 60,000+ Revel orders and payments
+for 11-22 → 11-28 with PostgreSQL. It found the API and sync working, with one
+late-visible record (handled by the completeness sweep PR). Yet the Revel tile
+read **FAILED**. A reader cannot tell "the integration is broken" from "the
+integration is fine and the business has four days to explain".
+
+## Proposed axes (each shown separately)
+
+| Axis | Question | Evidence (already collected, or by the sweep PR) | Statuses |
+|---|---|---|---|
+| 1. API connectivity | Did the last run reach Revel and finish every store? | `sync_state.status`, run log verdict (auth / HTTP / zero-row gates) | **SYNC HEALTHY** / **SYNC FAILED** |
+| 2. Sync completeness | Does PostgreSQL hold the same records Revel does? | completeness sweep stats (source vs local counts, missing, stale, repaired) | **COMPLETE** / **REPAIRED** (late records fetched) / **DATA MISSING** |
+| 3. Freshness | Is the newest synced window recent enough? | `revel.freshness` (sync `window_end` age) | **FRESH** / **STALE** / **PENDING** (before the daily window) |
+| 4. Financial reconciliation | Do orders and payments agree for the store-day? | `chat_sql.revel_store_breakdown` (unchanged) | **RECONCILED** / **PAYMENT TIMING REVIEW** / **OPEN TICKET** / **MISMATCH** |
+| 5. Business exceptions | Is a no-data day explained? | `closures.store_days` plus closure evidence (PR #47) | **CONFIRMED CLOSED** / **NO DATA – UNCONFIRMED** |
+
+The source tile's headline becomes the worst of axes 1–3 (**integration
+health**). Axes 4–5 are a separate, always-visible counter: "**N
+reconciliation exceptions need review**". Neither hides the other.
+
+## Mapping of today's verdicts (severities unchanged)
+
+| Current category | Axis | Proposed label | Severity (unchanged) | AI Chat / MCP (unchanged) |
+|---|---|---|---|---|
+| sync failed / auth / zero-row gate | 1 | SYNC FAILED | HIGH / CRITICAL | store-days not served |
+| `revel.freshness` stale | 3 | STALE | HIGH | not served |
+| sweep `orders_missing` / `payments_missing` > 0 after repair | 2 | DATA MISSING | HIGH | not served |
+| sweep repaired records | 2 | REPAIRED | info (no incident) | served once reconciled |
+| `missing_ingestion` (orders without items) | 2 | DATA MISSING | HIGH | not served |
+| `payment_timing` | 4 | PAYMENT TIMING REVIEW | WARNING | not served (withheld) |
+| `open_unpaid_tickets` | 4 | OPEN TICKET | WARNING | not served |
+| `reconciliation_mismatch` | 4 | MISMATCH | HIGH | not served |
+| `no_data` + confirmed closure + evidence | 5 | CONFIRMED CLOSED | ACCEPTED | nothing to serve |
+| `no_data` unconfirmed | 5 | NO DATA – UNCONFIRMED | HIGH | not served |
+| chat_sql `stale_data` on a historical day | see below | — | — | — |
+| before the daily window | 3 | PENDING | — | — |
+
+## Known misclassification to fix separately
+
+`chat_sql` assigns `stale_data` when a store's **newest order** is older than
+`FRESHNESS_MAX_LAG_HOURS`. It evaluates this for every historical day. A store
+closed for a holiday therefore made all its recent days fail as `stale_data`
+until it traded again: 25 incidents opened and auto-resolved on 11-27/28.
+
+Freshness belongs to axis 3, measured from the sync window, not from the last
+sale. The fix is a `chat_sql` verdict change and needs its own review, because
+AI Chat uses the same verdict.
+
+## What does NOT change
+
+- The ±0.5% tolerance and every existing verdict.
+- What AI Chat and MCP may serve. A store-day that fails reconciliation stays withheld whatever the axis display says.
+- Incident creation, severities and notifications.
+
+## Implementation sketch (after approval)
+
+1. `summary.overview()`: add `axes` per source. This is additive: existing keys and `state` are kept, so old clients are unaffected.
+2. Frontend: show the headline from axes 1–3 and an exceptions counter from 4–5.
+3. Persist the completeness sweep's per-store stats (status JSON like the backup tool, or a table) so axis 2 has evidence. Until then axis 2 shows UNKNOWN, never COMPLETE.
+4. Tests:
+   - a payment-timing-only state shows integration **SYNC HEALTHY** with 8 exceptions;
+   - a sync failure shows **SYNC FAILED** whatever the reconciliation state;
+   - `no_data` with no closure stays HIGH;
+   - axis 2 without sweep evidence is UNKNOWN.
+
+## Decisions needed
+
+1. Approve the five axes and the labels.
+2. Should the tile headline exclude axes 4–5 (recommended), or show the worse of the two groups?
+3. Approve fixing the `chat_sql` historical `stale_data` rule as a separate PR.
