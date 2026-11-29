@@ -61,8 +61,9 @@ The sweep accepts a fetch only if all of these hold:
 If `total_count` moves while paging (a store trading), it re-fetches **once** under a new
 archive key, then fails closed.
 
-The production trial hit this once on each of two runs, for Shepherd and Rosenberg. Both
-passed on the re-fetch.
+The production trial saw the count move twice while stores were trading. Shepherd moved
+once, before the re-fetch existed, and failed closed; its rerun completed. Rosenberg moved on
+a later run, re-fetched once and completed.
 
 `fetch_all_pages` itself still returns a partial list when a page comes back empty early.
 That is existing behaviour for the regular sync and is out of scope here; the sweep refuses
@@ -135,7 +136,7 @@ ORDER BY id DESC;
 
 | Scope | API requests | Runtime | Peak RSS |
 |---|---|---|---|
-| 7 days + today, 12 stores (serial) | 71 (+1 re-fetch for a trading store) | 368 s | Python 310 MB (process tree incl. Playwright driver 628 MB) |
+| 7 days + today, 12 stores (serial) | 71 (+ re-fetch when a trading store moves) | 368 s | Python 310 MB (process tree incl. Playwright driver 628 MB) |
 | 30 days, Rosenberg (largest store) | 75 (incl. 1 re-fetch) | 437 s | Python 523 MB (tree 904 MB) |
 
 - **Regular sync:** 16–22 min at a 1.0–1.3 GB peak (`journalctl`, last 8 runs).
