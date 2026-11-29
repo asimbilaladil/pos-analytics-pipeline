@@ -1,50 +1,69 @@
 #!/usr/bin/env python3
-"""Revel created_date completeness sweep (revel_completeness.py).
+"""Revel created_date completeness sweep: pure rules and compatibility (no DB).
 
-Production case (2026-11-29 audit): Ella payment 11433668 (created/updated
-2026-11-22 13:43:22 CT, $18.06) was missing from three Payment responses whose
-updated_date windows covered it; its order 19498515 stayed open locally with
-$18.06 due. Revel later exposed the payment and closed the order WITHOUT moving
+The end-to-end sweep (real upserts, queue, state table, crash/retry, locks) is
+pinned by tests/test_revel_completeness_db.py against an isolated database.
+
+Production case (2026-11-29 audit): Ella payment 11433668 was missing from three
+Payment responses whose updated_date windows covered it; its order 19498515 stayed
+open locally. Revel later exposed the payment and closed the order WITHOUT moving
 either updated_date, so the updated_date sync could never fetch them again.
 
 Pins:
-  1. diff: missing / stale detection, money rounding, second-precision times,
-     monotonic refunded/deleted never re-"repaired"
-  2. the Ella case is repaired: exactly the missing payment + the stale order are
-     upserted, dependents fetched only for that order, its date queued
-  3. a clean window writes nothing (second run is a no-op)
-  4. local rows absent from the source are reported, never deleted
-  5. a mass difference (> max repairs) changes nothing
-  6. disabled by default; a fetch failure raises before any write
-  7. window = trailing Chicago days to now - safety delay; deterministic paging
-  8. wired into run_establishment_updated and isolated there
+  1. diff rules (missing / stale, money rounding, second-precision times,
+     monotonic refunded/deleted)
+  2. source completeness: total_count agreement, early empty page, duplicates,
+     missing ids, missing metadata -> SourceIncomplete
+  3. pipeline.fetch_all_pages meta_out: observes pages without changing the
+     result or the requests; timeout after earlier pages raises
+  4. fetch_orders_by_id: one page per batch, establishment + id__in, fails
+     closed if the filter is not honoured
+  5. business dates: same-day, prepaid, midnight crossing, refund against an
+     older order, DST (spring and fall)
+  6. window: 7 Chicago days + today to now - 2 min; DST
+  7. wiring: after the items self-heal, isolated, primary-sync gate, off by default
+  8. compatibility: the updated_date sync, 48h overlap, ±0.5% tolerance and
+     target isolation are unchanged; no file outside the sweep is touched
 Run: venv/bin/python tests/test_revel_completeness.py
 """
+import json
 import os
+import subprocess
 import sys
-from contextlib import contextmanager
-from datetime import datetime, timezone
+import tempfile
+from datetime import date, datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 os.environ.setdefault("ESTABLISHMENTS", "7")
+os.environ["RAW_ARCHIVE_DIR"] = tempfile.mkdtemp(prefix="sweep-archive-")   # never the real archive
 import pipeline as P  # noqa: E402
 import revel_completeness as C  # noqa: E402
 import sync_updated as S  # noqa: E402
 
+P.time.sleep = lambda s: None          # retries without the 5 s waits
 results = []
+BASE = "cc5813bc1a1db695338cffb2c4ad36358c9cc9cb"
 
 
 def check(name, ok, detail=""):
     results.append((name, bool(ok)))
-    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" -- {detail}" if not ok and detail else ""))
+    print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" -- {detail}" if not ok and detail != "" else ""))
+
+
+def raises(fn, exc=C.SourceIncomplete):
+    try:
+        fn()
+    except exc as e:
+        return str(e) or True
+    return False
 
 
 def utc(s):
     return P.parse_dt(s)
 
 
-# Verbatim shapes (ids, timestamps, amounts) from the Revel API / orders_v2 on 2026-11-29.
+D = date.fromisoformat
 SRC_ORDER = {"id": 19498515, "created_date": "2026-11-22T13:40:36", "updated_date": "2026-11-22T13:43:50",
              "closed": True, "deleted": False, "final_total": "18.060000", "remaining_due": 0.0}
 SRC_PAY = {"id": 11433668, "order": "/resources/Order/19498515/", "created_date": "2026-11-22T13:43:22",
@@ -65,64 +84,6 @@ LOCAL_PAYS = {11433001: {"id": 11433001, "order_id": 19498001, "created_date": u
                          "updated_date": utc("2026-11-22T12:05:00"), "payment_date": utc("2026-11-22T12:05:00"),
                          "amount": 9.99, "tip": 0.0, "refunded": False, "deleted": False}}
 
-
-class Conn:
-    """Answers the two local SELECTs; records commits/rollbacks."""
-
-    def __init__(self, orders, pays):
-        self.orders, self.pays, self.calls, self.params = orders, pays, [], []
-
-    @contextmanager
-    def cursor(self):
-        yield self
-
-    def execute(self, sql, params):
-        self.params.append(params)
-        src = self.orders if "remaining_due" in sql else self.pays
-        rows = list(src.values())
-        self.description = [(k,) for k in (rows[0].keys() if rows else ["id"])]
-        self._rows = [tuple(r.values()) for r in rows]
-
-    def fetchall(self):
-        return self._rows
-
-    def commit(self):
-        self.calls.append("commit")
-
-    def rollback(self):
-        self.calls.append("rollback")
-
-
-class Rig:
-    def __init__(self, src_orders, src_pays, fail=None):
-        self.src = {"Order": src_orders, "Payment": src_pays}
-        self.fail, self.fetches, self.upserts, self.queued, self.items, self.hist = fail, [], [], [], [], []
-        P.upsert_orders = lambda cur, rows, target="production": self.upserts.append(("orders", [r[0] for r in rows], target)) or {}
-        P.upsert_payments = lambda cur, rows, target="production": self.upserts.append(("payments", [r[0] for r in rows], target)) or {}
-        C.dirty_date_queue.enqueue_dirty_dates = lambda cur, est, dates, source_run_id=None: self.queued.append(sorted(dates))
-
-    def fetch(self, context, endpoint, params, label="", **kw):
-        res = endpoint.rstrip("/").split("/")[-1]
-        self.fetches.append((res, dict(params), kw))
-        if self.fail == res:
-            raise RuntimeError("HTTP 502 at offset 1000")
-        return [dict(x) for x in self.src[res]]
-
-    def sync_items(self, context, conn, est, run_id, ids, cache, target="production", window_prefix=None):
-        self.items.append((list(ids), window_prefix))
-        return {"rows_affected": 1}, {"rows_affected": 0}
-
-    def sync_history(self, context, conn, est, run_id, ids, target="production", window_prefix=None):
-        self.hist.append(list(ids))
-        return {"rows_affected": 1}
-
-    def run(self, conn, days=7):
-        return C.completeness_sweep(None, conn, 7, "run-t", {}, target="shadow_v2", days=days,
-                                    now=datetime(2026, 11, 29, 15, 10, tzinfo=timezone.utc),
-                                    fetch=self.fetch, sync_items=self.sync_items,
-                                    sync_history=self.sync_history)
-
-
 print("1. diff rules")
 d = C.diff_orders([SRC_ORDER, OK_ORDER], LOCAL_ORDERS)
 check("stale order found (closed + remaining_due), clean order not (microseconds ignored)",
@@ -135,87 +96,219 @@ check("monotonic refunded: local True / source False is NOT a difference",
 check("source refunded True over local False IS a difference",
       C.diff_payments([{**OK_PAY, "refunded": True}], LOCAL_PAYS)[0][1] == ["refunded"])
 check("amount change detected", C.diff_payments([{**OK_PAY, "amount": "10.49"}], LOCAL_PAYS)[0][1] == ["amount"])
+check("negative refund amount compared exactly",
+      C.diff_payments([{**OK_PAY, "amount": "-9.990000"}], LOCAL_PAYS)[0][1] == ["amount"])
+check("order moved upstream is NOT a repairable difference (the upsert never rewrites order_id)",
+      C.diff_payments([{**OK_PAY, "order": "/resources/Order/1/"}], LOCAL_PAYS) == [])
 check("order missing locally detected", C.diff_orders([{**OK_ORDER, "id": 1}], LOCAL_ORDERS)[0][1] == ["missing"])
 check("a record without created_date is ignored (cannot be dated)",
       C.diff_orders([{"id": 5, "created_date": None}], {}) == [])
+check("customer is not compared (Revel rotates it without moving updated_date)",
+      C.diff_orders([{**OK_ORDER, "customer": "/resources/Customer/387287/"}], LOCAL_ORDERS) == [])
 
-print("2. the Ella 11-22 case is repaired, and only it")
-rig = Rig([SRC_ORDER, OK_ORDER], [SRC_PAY, OK_PAY])
-conn = Conn(LOCAL_ORDERS, LOCAL_PAYS)
-st = rig.run(conn)
-check("exactly the stale order and the missing payment are upserted to the v2 tables",
-      rig.upserts == [("orders", [19498515], "shadow_v2"), ("payments", [11433668], "shadow_v2")], rig.upserts)
-check("stats: 1 stale order, 1 missing payment, applied",
-      st["orders_stale"] == 1 and st["payments_missing"] == 1 and st["orders_missing"] == 0
-      and st["payments_stale"] == 0 and st["applied"], st)
-check("business date 2026-11-22 queued for feature recompute", rig.queued == [[datetime(2026, 11, 22).date()]],
-      rig.queued)
-check("items/modifiers/history fetched only for the repaired order, own archive prefix",
-      rig.items == [([19498515], "completeness")] and rig.hist == [[19498515]], (rig.items, rig.hist))
-check("one commit after the upserts", conn.calls == ["commit"], conn.calls)
+print("2. source completeness")
+recs = [{"id": 1}, {"id": 2}]
+check("complete: total agrees on every page and equals the count",
+      C.check_complete(recs, {"total_counts": [2, 2], "pages": 2, "stopped_on_empty_page": False}, "x")
+      == {"total_count": 2, "pages": 2})
+check("empty window is complete (total 0, one page)",
+      C.check_complete([], {"total_counts": [0], "pages": 1, "stopped_on_empty_page": False}, "x")["total_count"] == 0)
+check("duplicate ids -> SourceIncomplete", raises(lambda: C.check_complete(
+    [{"id": 1}, {"id": 1}], {"total_counts": [2], "pages": 1}, "x")))
+check("stopped on an empty page before total_count -> SourceIncomplete", raises(lambda: C.check_complete(
+    recs, {"total_counts": [2500, 2500], "pages": 3, "stopped_on_empty_page": True}, "x")))
+check("total_count changed during pagination -> SourceIncomplete", raises(lambda: C.check_complete(
+    recs, {"total_counts": [2, 3], "pages": 2}, "x")))
+check("count != total_count -> SourceIncomplete", raises(lambda: C.check_complete(
+    recs, {"total_counts": [3], "pages": 1}, "x")))
+check("record without id -> SourceIncomplete", raises(lambda: C.check_complete(
+    [{"id": 1}, {}], {"total_counts": [2], "pages": 1}, "x")))
+check("no pagination metadata (a fetcher that cannot prove completeness) -> SourceIncomplete",
+      raises(lambda: C.check_complete(recs, {}, "x")))
 
-print("3. clean window -> no write (idempotent second run)")
-rig = Rig([OK_ORDER], [OK_PAY])
-conn = Conn({19498001: LOCAL_ORDERS[19498001]}, LOCAL_PAYS)
-st = rig.run(conn)
-check("nothing upserted, queued, fetched for dependents, or committed",
-      not rig.upserts and not rig.queued and not rig.items and conn.calls == [] and st["applied"] is False, st)
 
-print("4. local-only rows are reported, never deleted")
-rig = Rig([OK_ORDER], [OK_PAY])
-conn = Conn(LOCAL_ORDERS, LOCAL_PAYS)            # 19498515 local, absent from source
-st = rig.run(conn)
-check("local order not in source -> counted, no write", st["local_orders_not_in_source"] == 1
-      and not rig.upserts, st)
+def moving_fetch(script):
+    calls = []
 
-print("5. mass difference -> change nothing")
-saved = C.SWEEP_MAX_REPAIRS
-C.SWEEP_MAX_REPAIRS = 1
-rig = Rig([SRC_ORDER, OK_ORDER], [SRC_PAY, OK_PAY])
-st = rig.run(Conn(LOCAL_ORDERS, LOCAL_PAYS))
-C.SWEEP_MAX_REPAIRS = saved
-check("2 differences > max 1 -> error, nothing upserted", st.get("error") == "too_many_differences"
-      and not rig.upserts, st)
+    def f(context, endpoint, params, label="", resource=None, meta_out=None, **kw):
+        totals = script.pop(0)
+        calls.append(kw.get("window_key"))
+        meta_out.update(total_counts=totals, pages=len(totals), stopped_on_empty_page=False)
+        return [{"id": i} for i in range(totals[-1])]
+    return f, calls
 
-print("6. disabled by default; fetch failure writes nothing")
-check("default REVEL_COMPLETENESS_SWEEP_DAYS is 0 (off)", C.SWEEP_DAYS == 0 or
-      os.environ.get("REVEL_COMPLETENESS_SWEEP_DAYS"))
-rig = Rig([SRC_ORDER], [SRC_PAY])
-check("days=0 -> disabled, no fetch", rig.run(Conn({}, {}), days=0) == {"enabled": False} and not rig.fetches)
-rig = Rig([SRC_ORDER], [SRC_PAY], fail="Payment")
-conn = Conn(LOCAL_ORDERS, LOCAL_PAYS)
-try:
-    rig.run(conn)
-    raised = False
-except RuntimeError:
-    raised = True
-check("payments fetch fails -> raises, nothing compared or written", raised and not rig.upserts
-      and conn.calls == [])
 
-print("7. window and paging")
-rig = Rig([OK_ORDER], [OK_PAY])
-conn = Conn({19498001: LOCAL_ORDERS[19498001]}, LOCAL_PAYS)
-rig.run(conn, days=7)
-p = rig.fetches[0][1]
-check("created_date window = 7 Chicago days back to local midnight, up to now - 2 min (naive CT)",
-      p["created_date__gte"] == "2026-11-22T00:00:00" and p["created_date__lt"] == "2026-11-29T09:08:00", p)
-check("deterministic pagination (order_by=id) and establishment filter",
-      p["order_by"] == "id" and p["establishment"] == 7)
-check("raw archive window_key isolates sweep pages from the regular sync's",
-      all(f[2]["window_key"] == "completeness" for f in rig.fetches))
-lo, hi = conn.params[0][1], conn.params[0][2]
-check("local comparison uses the same window", lo == datetime(2026, 11, 22, 6, 0, tzinfo=timezone.utc)
-      and hi == datetime(2026, 11, 29, 15, 8, tzinfo=timezone.utc), (lo, hi))
-s, e = C.sweep_window(datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc), 1)    # DST starts 03-08
-check("DST: window start is local midnight (CST before, CDT after)",
-      s == datetime(2026, 3, 8, 6, 0, tzinfo=timezone.utc), s)
+f, calls = moving_fetch([[5218, 5219], [5219, 5219]])
+got, m = C.fetch_complete(f, None, "Order", {}, "orders", "orders", {"window_key": "completeness"})
+check("total_count moved while paging (live trading): re-fetched once, then accepted",
+      len(got) == 5219 and calls == ["completeness", "completeness_refetch"], calls)
+f, calls = moving_fetch([[5218, 5219], [5219, 5220]])
+check("moved again on the re-fetch -> SourceIncomplete (no third fetch)",
+      raises(lambda: C.fetch_complete(f, None, "Order", {}, "orders", "orders", {"window_key": "completeness"}))
+      and len(calls) == 2)
+f, calls = moving_fetch([[3000, 3000]])
+check("other incompleteness (count != total) is NOT re-fetched",
+      raises(lambda: C.fetch_complete(lambda *a, **k: (k["meta_out"].update(total_counts=[3000], pages=3,
+             stopped_on_empty_page=False) or [{"id": 1}]), None, "Order", {}, "o", "orders", {})))
 
-print("8. wired into run_establishment_updated, isolated")
+
+class Resp:
+    def __init__(self, status, body):
+        self.status, self._b = status, body
+
+    def text(self):
+        return self._b
+
+
+class Ctx:
+    """Fake Playwright context: pages served from a script of (status, payload|Exception)."""
+
+    def __init__(self, script):
+        self.script, self.requests = list(script), []
+        self.request = self
+
+    def get(self, endpoint, params=None):
+        self.requests.append(dict(params))
+        st, payload = self.script.pop(0)
+        if isinstance(payload, Exception):
+            raise payload
+        return Resp(st, json.dumps(payload))
+
+
+def page(ids, total):
+    return {"meta": {"total_count": total}, "objects": [{"id": i} for i in ids]}
+
+
+print("3. fetch_all_pages meta_out (observer only)")
+two = [(200, page(range(1000), 1500)), (200, page(range(1000, 1500), 1500))]
+ep = f"{P.BASE_URL}/resources/Payment/"
+meta = {}
+a = P.fetch_all_pages(Ctx(two), ep, {"order_by": "id"}, meta_out=meta)
+b_ctx = Ctx(two)
+b = P.fetch_all_pages(b_ctx, ep, {"order_by": "id"})
+check("same records with and without meta_out", a == b and len(a) == 1500)
+check("same requests with and without meta_out (limit 1000, offsets 0/1000)",
+      [r["offset"] for r in b_ctx.requests] == [0, 1000] and all(r["limit"] == 1000 for r in b_ctx.requests))
+check("meta_out records both pages' total_count and no early stop",
+      meta == {"total_counts": [1500, 1500], "pages": 2, "stopped_on_empty_page": False}, meta)
+meta = {}
+short = P.fetch_all_pages(Ctx([(200, page(range(1000), 2500)), (200, page([], 2500))]), ep, {}, meta_out=meta)
+check("empty page before total_count: legacy caller still gets the partial list (unchanged) ...",
+      len(short) == 1000)
+check("... but meta_out flags it and the sweep refuses it",
+      meta["stopped_on_empty_page"] is True and raises(lambda: C.check_complete(short, meta, "x")), meta)
+timeout = [(200, page(range(1000), 2000))] + [(200, RuntimeError("Timeout 30000ms exceeded"))] * 3
+check("timeout after an earlier successful page raises (no partial list returned)",
+      raises(lambda: P.fetch_all_pages(Ctx(timeout), ep, {}, meta_out={}), RuntimeError))
+http429 = [(200, page(range(1000), 2000))] + [(429, {"error": "throttled"})] * 3
+check("HTTP 429 is retried 3 times, then raises (never a partial success)",
+      raises(lambda: P.fetch_all_pages(Ctx(http429), ep, {}, meta_out={}), RuntimeError))
+
+print("4. fetch_orders_by_id")
+ok_ctx = Ctx([(200, {"meta": {"total_count": 2}, "objects": [{"id": 5}, {"id": 9}]})])
+got = C.fetch_orders_by_id(ok_ctx, 7, [5, 9, 11], "run-t1", date(2026, 11, 29))
+check("returns only the found ids; 11 left for the caller to treat as unresolved", sorted(got) == [5, 9])
+rq = ok_ctx.requests[0]
+check("one request with establishment, id__in, order_by=id, limit 1000",
+      rq["establishment"] == 7 and rq["id__in"] == "5,9,11" and rq["order_by"] == "id" and rq["limit"] == 1000)
+check("filter not honoured (total_count larger than asked) -> SourceIncomplete",
+      raises(lambda: C.fetch_orders_by_id(Ctx([(200, {"meta": {"total_count": 4000}, "objects": [
+          {"id": i} for i in range(1000)]})]), 7, [5, 9], "run-t2")))
+check("an id we did not ask for -> SourceIncomplete",
+      raises(lambda: C.fetch_orders_by_id(Ctx([(200, {"meta": {"total_count": 1}, "objects": [
+          {"id": 77}]})]), 7, [5], "run-t3")))
+big = Ctx([(200, {"meta": {"total_count": 0}, "objects": []})] * 2)
+C.fetch_orders_by_id(big, 7, list(range(1, 301)), "run-t4")
+check("batched: 300 ids -> 2 requests of <= 200", [len(r["id__in"].split(",")) for r in big.requests] == [200, 100])
+
+print("5. business dates")
+o = lambda i, c: {"id": i, "created_date": c}
+p = lambda i, oid, c: {"id": i, "order": f"/resources/Order/{oid}/", "created_date": c}
+f, r = C.classify_dates([o(1, "2026-11-22T13:40:36")], [p(2, 1, "2026-11-22T13:43:22")], {1: o(1, "2026-11-22T13:40:36")})
+check("same day: feature {D}, recon {D}", f == {D("2026-11-22")} and r == {D("2026-11-22")})
+f, r = C.classify_dates([], [p(2, 9, "2026-11-27T10:39:52")], {9: o(9, "2026-11-28T03:00:00")})
+check("prepaid: no feature date (order unchanged); recon = payment day + pickup day",
+      f == set() and r == {D("2026-11-27"), D("2026-11-28")})
+f, r = C.classify_dates([], [p(2, 9, "2026-11-28T00:00:34")], {9: o(9, "2026-11-27T23:58:11")})
+check("midnight crossing: recon = order day + next day", r == {D("2026-11-27"), D("2026-11-28")})
+f, r = C.classify_dates([o(9, "2026-11-04T12:00:00")], [p(2, 9, "2026-11-25T20:56:12")], {9: o(9, "2026-11-04T12:00:00")})
+check("refund against an older order: feature = old order day; recon = old day + refund day",
+      f == {D("2026-11-04")} and r == {D("2026-11-04"), D("2026-11-25")})
+f, r = C.classify_dates([], [p(2, 9, "2026-11-24T09:00:00")], {})
+check("payment whose order is unresolved: only the payment day (no invented order date)",
+      f == set() and r == {D("2026-11-24")})
+check("DST spring-forward day: 23:30 CDT stays on 03-08, 00:30 CST on 03-08",
+      C.business_date("2026-03-08T23:30:00") == D("2026-03-08") and C.business_date("2026-03-08T00:30:00") == D("2026-03-08"))
+check("DST fall-back: 01:30 (repeated hour) on 11-01 stays on 11-01; DB UTC 2026-11-02 05:59 -> 11-01",
+      C.business_date("2026-11-01T01:30:00") == D("2026-11-01")
+      and C.business_date(datetime(2026, 11, 2, 5, 59, tzinfo=timezone.utc)) == D("2026-11-01"))
+
+print("6. window")
+s_, e_ = C.sweep_window(datetime(2026, 11, 29, 15, 10, tzinfo=timezone.utc), 7)
+check("7 days: from 11-22 00:00 CT (06:00 UTC) to now - 2 min", s_ == datetime(2026, 11, 22, 6, 0, tzinfo=timezone.utc)
+      and e_ == datetime(2026, 11, 29, 15, 8, tzinfo=timezone.utc), (s_, e_))
+check("naive-CT bounds sent to Revel", S.format_revel_dt(s_) == "2026-11-22T00:00:00"
+      and S.format_revel_dt(e_) == "2026-11-29T09:08:00")
+s_, _ = C.sweep_window(datetime(2026, 3, 9, 12, 0, tzinfo=timezone.utc), 1)
+check("DST: window start is local midnight (CST before the switch)", s_ == datetime(2026, 3, 8, 6, 0, tzinfo=timezone.utc), s_)
+s_, _ = C.sweep_window(datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc), 1)
+check("DST: window start is local midnight (CDT before fall-back)", s_ == datetime(2026, 11, 1, 5, 0, tzinfo=timezone.utc), s_)
+
+print("7. wiring")
 src = open("sync_updated.py").read()
 seg = src[src.index("def run_establishment_updated"):src.index("# ─── Self-heal: paid orders with no items")]
 check("called after items self-heal inside a try/except that rolls back and continues",
       seg.index("repair_missing_items(") < seg.index("completeness_sweep(")
       and 'report["completeness"] = {"error": str(exc)}' in seg)
+check("primary-sync gate passed: skipped when this store's orders or payments failed",
+      "primary_ok=primary_ok" in seg and 'for r in ("orders", "payments")' in seg)
+check("called after the orders watermark decision (the sweep never gates or moves it)",
+      seg.index("commit_orders_watermark(") < seg.index("completeness_sweep("))
+check("default REVEL_COMPLETENESS_SWEEP_DAYS is 0 (off)", C.SWEEP_DAYS == 0 or os.environ.get("REVEL_COMPLETENESS_SWEEP_DAYS"))
+check("days=0 -> disabled, nothing touched", C.completeness_sweep(None, None, 7, "r", {}, days=0) == {"enabled": False})
+check("mass-difference guard default unchanged (2000)", C.SWEEP_MAX_REPAIRS == 2000 or os.environ.get("REVEL_COMPLETENESS_MAX_REPAIRS"))
+csrc = open("revel_completeness.py").read()
+check("the sweep never references sync_state / watermark writers",
+      "sync_state" not in csrc and "record_sync_success" not in csrc and "commit_orders_watermark" not in csrc)
+check("the sweep never deletes", "DELETE" not in csrc.upper().replace("NEVER DELETE", "").replace("DELETES", "")
+      .replace("DELETED", ""))
+
+print("8. compatibility")
+
+
+def base(path):
+    return subprocess.run(["git", "show", f"{BASE}:{path}"], capture_output=True, text=True).stdout
+
+
+def func(text, name):
+    i = text.index(f"def {name}(")
+    j = text.find("\ndef ", i + 1)
+    return text[i:j]
+
+
+bs = base("sync_updated.py")
+for fn in ("sync_orders", "sync_payments", "get_sync_window", "record_sync_success",
+           "sync_order_items_and_modifiers", "sync_order_history", "commit_orders_watermark"):
+    check(f"sync_updated.{fn} byte-identical to the deployed release", func(src, fn) == func(bs, fn))
+check("48h overlap unchanged", "OVERLAP = timedelta(hours=48)" in src)
+bp = base("pipeline.py")
+cur_p = open("pipeline.py").read()
+check("pipeline.upsert_orders / upsert_payments / build_order_row byte-identical",
+      all(func(cur_p, f) == func(bp, f) for f in ("upsert_orders", "upsert_payments", "build_order_row")))
+check("±0.5% reconciliation tolerance unchanged", "RECON_TOLERANCE_PCT = 0.5" in open("chat_sql.py").read()
+      and base("chat_sql.py") == open("chat_sql.py").read())
+check("targets isolated: shadow_v2 -> *_v2 tables, production -> legacy tables, feature queue only for shadow_v2",
+      C._TABLES == {"shadow_v2": ("orders_v2", "payments_v2", "order_items_v2"),
+                    "production": ("orders", "payments", "order_items")}
+      and 'if target == "shadow_v2" and feature_dates:' in csrc)
+changed = set(subprocess.run(["git", "diff", "--name-only", BASE], capture_output=True, text=True).stdout.split())
+changed |= set(subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], capture_output=True,
+                              text=True).stdout.split())
+allowed = {"revel_completeness.py", "sync_updated.py", "pipeline.py", "migrations/66_revel_completeness_sweep.sql",
+           "tests/test_revel_completeness.py", "tests/test_revel_completeness_db.py",
+           "docs/REVEL_COMPLETENESS_SWEEP.md", "scripts/revel_completeness_trial.py"}
+check("no file outside the sweep is changed (no HME, pricing, chat or monitoring code)",
+      changed <= allowed, sorted(changed - allowed))
 
 passed = sum(1 for _, ok in results if ok)
 print(f"\n{passed}/{len(results)} passed")

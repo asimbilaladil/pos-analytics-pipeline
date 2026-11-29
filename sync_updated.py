@@ -913,10 +913,14 @@ def run_establishment_updated(context, conn, est_id: int, run_id: str, modifier_
     # the trailing days by created_date and repairs records Revel exposed late
     # without moving their updated_date (see revel_completeness.py). Isolated
     # like every other step: a failure is logged and never fails the store.
+    # It does not run when this store's regular orders or payments sync failed in
+    # this run (recorded as SKIPPED_PRIMARY_FAILED): during an outage it would
+    # only add load, and the next run re-covers the same window anyway.
+    primary_ok = all(report.get(r, {}).get("rows_failed", 0) != -1 for r in ("orders", "payments"))
     try:
         import revel_completeness
         report["completeness"] = revel_completeness.completeness_sweep(
-            context, conn, est_id, run_id, modifier_cache, target=target)
+            context, conn, est_id, run_id, modifier_cache, target=target, primary_ok=primary_ok)
     except Exception as exc:
         conn.rollback()
         log.error("  [completeness] est=%s FAILED: %s", est_id, exc)

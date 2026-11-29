@@ -222,7 +222,8 @@ def login_and_save(context, page):
 def fetch_all_pages(context, endpoint: str, params: dict, label="records",
                      *, resource: str = None, run_id: str = None,
                      establishment_id: int = None, date_window: tuple = None,
-                     archive_date: date = None, window_key: str = None) -> list:
+                     archive_date: date = None, window_key: str = None,
+                     meta_out: dict = None) -> list:
     """
     Paginate through all results from a Revel endpoint.
     Params are passed as a dict so Playwright correctly URL-encodes
@@ -248,7 +249,16 @@ def fetch_all_pages(context, endpoint: str, params: dict, label="records",
     period) and would collide at page 1. Every other existing caller fetches
     exactly one window per (resource, establishment, run_id) and leaves this
     unset — no behavior change for them.
+
+    meta_out (completeness sweep): when a dict is passed, it is filled with
+    what pagination observed -- every page's meta.total_count, the page count,
+    and whether the loop stopped on an empty page before reaching total_count
+    -- so a caller that must not act on a partial list can prove completeness.
+    Purely an observer: return value, requests and stop conditions are
+    unchanged, and every existing caller leaves it unset.
     """
+    if meta_out is not None:
+        meta_out.update(total_counts=[], pages=0, stopped_on_empty_page=False)
     all_records = []
     offset = 0
     # One re-authentication per fetch, tracked across pages so an expired
@@ -328,8 +338,13 @@ def fetch_all_pages(context, endpoint: str, params: dict, label="records",
 
         records = data.get("objects", [])
         total = data.get("meta", {}).get("total_count", 0)
+        if meta_out is not None:
+            meta_out["total_counts"].append(total)
+            meta_out["pages"] += 1
 
         if not records:
+            if meta_out is not None and len(all_records) < total:
+                meta_out["stopped_on_empty_page"] = True
             break
 
         all_records.extend(records)
