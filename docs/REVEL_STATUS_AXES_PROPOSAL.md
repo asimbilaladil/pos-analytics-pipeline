@@ -21,7 +21,7 @@ For Revel, the open incidents on 2026-11-29 were:
 
 The same day, a record-level audit compared 60,000+ Revel orders and payments
 for 11-22 → 11-28 with PostgreSQL. It found the API and sync working, with one
-late-visible record (handled by the completeness sweep PR). Yet the Revel tile
+late-visible record (recovered the same day with the existing backfill tools; the completeness sweep PR prevents a recurrence). Yet the Revel tile
 read **FAILED**. A reader cannot tell "the integration is broken" from "the
 integration is fine and the business has four days to explain".
 
@@ -66,6 +66,23 @@ until it traded again: 25 incidents opened and auto-resolved on 11-27/28.
 Freshness belongs to axis 3, measured from the sync window, not from the last
 sale. The fix is a `chat_sql` verdict change and needs its own review, because
 AI Chat uses the same verdict.
+
+## Known coverage gap: retroactive changes to older days
+
+`[revel] lookback_days = 3` re-checks only the last three closed days plus
+days with an open incident. A refund or void dated today against an older
+ticket zeroes that ticket, which changes the older day's reconciliation.
+That day is never re-checked.
+
+Evidence from 2026-11-29: refunds entered at Shepherd on 11-25 against
+tickets from 11-04 to 11-23 now make Shepherd 11-09, 11-18 and 11-19 fail
+the existing ±0.5% rule. No incident exists for them. AI Chat is still safe,
+because it recomputes the verdict live and withholds those days, but the
+dashboard never shows them.
+
+Proposed fix, separate and to be approved: extend the Revel lookback to the
+dates of any ticket refunded or voided in the lookback window. Do not widen
+the whole window. This is detection only; the tolerance does not change.
 
 ## What does NOT change
 
