@@ -18,9 +18,11 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 
 from .. import clock
+from ..config import closure_label
 from ..model import (ACCEPTED, CRITICAL, FAIL, HIGH, OK, PENDING, SRC_REVEL, WARNING,
                      CheckResult)
 from ..pg import rows
+from . import closures
 
 _PATCH_LOCK = threading.Lock()
 CHECK_SYNC = "sync_freshness"
@@ -184,10 +186,11 @@ def reconciliation(ctx) -> list[CheckResult]:
         for s in stores:                  # an active store with no row at all
             if s["id"] in seen or s["id"] in accepted:
                 continue
-            if closed:
+            why, cev = (closed, {}) if closed else _store_closure(ctx, s["id"], d)
+            if why:
                 out.append(CheckResult(source=SRC_REVEL, check=CHECK_RECON, state=ACCEPTED,
                                        store_id=s["id"], store_name=s["name"], business_date=d,
-                                       title=f"Closed: {closed}"))
+                                       title=f"Closed: {why}", evidence=cev))
             else:
                 hard += 1
                 out.append(CheckResult(
@@ -195,7 +198,7 @@ def reconciliation(ctx) -> list[CheckResult]:
                     store_id=s["id"], store_name=s["name"], business_date=d,
                     category="no_data", title="No Revel orders or payments for the day",
                     expected="orders and payments for a trading day", actual="none",
-                    actions=_actions("no_data")))
+                    evidence=cev, actions=_actions("no_data")))
         n = len(stores) - len(accepted)
         net = dict(source=SRC_REVEL, check=CHECK_NETWORK, business_date=d,
                    expected=f"most stores reconciled within ±{tol}%")
@@ -248,9 +251,15 @@ def _classify(ctx, s, d, tol, cfg, accepted) -> CheckResult:
     if s["revel_status"] == "PASS":
         return CheckResult(state=OK, title="Reconciled", evidence=ev, **base)
     cat = s.get("failure_category") or "reconciliation_mismatch"
-    if cat == "no_data" and d in cfg["accepted_closed_dates"]:
-        return CheckResult(state=ACCEPTED, title=f"Closed: {cfg['accepted_closed_dates'][d]}",
-                           evidence=ev, **base)
+    if cat == "no_data":
+        # Only a no-data verdict can be a closure: a network-wide accepted date, or
+        # a business-confirmed store-day closure the sources support.
+        why = cfg["accepted_closed_dates"].get(d)
+        if not why:
+            why, cev = _store_closure(ctx, est, d)
+            ev.update(cev)
+        if why:
+            return CheckResult(state=ACCEPTED, title=f"Closed: {why}", evidence=ev, **base)
     actual = "; ".join(ev["failure_reasons"]) or cat
     if cat == "payment_timing":
         return CheckResult(
@@ -273,6 +282,17 @@ def _classify(ctx, s, d, tol, cfg, accepted) -> CheckResult:
     return CheckResult(state=FAIL, severity=HIGH, category=cat,
                        title=_TITLES.get(cat, "Sales reconciliation mismatch"),
                        actual=actual, evidence=ev, actions=_actions(cat), **base)
+
+
+def _store_closure(ctx, est, d) -> tuple[str | None, dict]:
+    """(label, evidence) when a business-confirmed closure for exactly this
+    store-day is supported by the sources; (None, evidence) otherwise."""
+    rec, why, ev = closures.evidence(ctx, est, d)
+    if rec is None:
+        return None, {}
+    if why:
+        return None, {**ev, "closure_not_accepted": why}
+    return closure_label(rec), ev
 
 
 def _delta_dollars(reasons: list[str]) -> float | None:

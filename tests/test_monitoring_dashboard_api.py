@@ -175,7 +175,8 @@ check("revel.freshness records active establishments as covered_stores",
 mapped = [{"hme_store_number": "108", "establishment_id": 6, "store_name": "LCF Katy"}]
 ctx = engine.Context(mcfg._merge(CFG, {"hme": {"lookback_days": 1}}), Store(":memory:"), now, "data",
                      pg_connect=lambda: PG([("FROM hme_ingest_run", []), ("FROM hme_store_mapping m", mapped),
-                                            ("FROM v_hme_store_day_trust_llm", []), ("FROM hme_store_ingest_result r", [])]))
+                                            ("FROM v_hme_store_day_trust_llm", []), ("FROM hme_store_ingest_result r", []),
+                                            ("FROM hme_store_ingest_result x", []), ("FROM hme_store_daily", [])]))
 hme.days(ctx)
 check("hme.days records VERIFIED active mappings as covered_stores (Downtown Houston absent)",
       ctx.source_updates["hme"][1]["covered_stores"] == [{"id": 6, "name": "LCF Katy"}]

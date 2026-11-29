@@ -35,7 +35,7 @@ from monitoring import engine, notify  # noqa: E402
 from monitoring.checks import CheckSpec  # noqa: E402
 from monitoring.checks import chat, hme, infra, mcp, r365, revel, selfmon, services  # noqa: E402
 from monitoring.config import CHICAGO  # noqa: E402
-from monitoring.model import (CRITICAL, FAIL, HIGH, OK, PENDING, WARNING,  # noqa: E402
+from monitoring.model import (ACCEPTED, CRITICAL, FAIL, HIGH, OK, PENDING, WARNING,  # noqa: E402
                               CheckResult, dedup_key)
 from monitoring.store import Store  # noqa: E402
 
@@ -129,6 +129,18 @@ def spec(fn, name="t.check", tiers=("data",), **kw):
 
 def active(store):
     return {r["dedup_key"]: dict(r) for r in store.active_incidents()}
+
+
+def closure_ev(**over):
+    """A closure_evidence row: by default a genuine closure (synced past the
+    date, no trading orders, no positive HME figures)."""
+    return {"revel_real_orders": 0, "revel_trading_orders": 0, "revel_first_order_local": None,
+            "revel_last_order_local": None, "revel_synced_past_date": True,
+            "hme_stored_rows": 0, **over}
+
+
+def closure(reason="Thanksgiving: closed", by="GM (Store 26)", at="2026-11-29T09:00"):
+    return {"reason": reason, "confirmed_by": by, "confirmed_at": at}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -363,7 +375,9 @@ fake_cs = FakeChatSql({D: [
        ["sales reconciliation off by +2.00% ($+120.00); tolerance ±0.5%"]),
 ]})
 open_due = {15: (5, 54.18), 40: (0, 0)}
+CLOSURE_EV = {}                    # est -> closure_evidence row (default: genuine closure)
 pg = FakePG([
+    ("closure_evidence", lambda p: [CLOSURE_EV.get(p["est"], closure_ev())]),
     ("FROM establishments WHERE active", STORES),
     ("c.closed IS NOT TRUE", lambda p: [{"open_tickets": open_due[p["est"]][0],
                                          "open_due": open_due[p["est"]][1]}]),
@@ -450,6 +464,60 @@ try:
     check("no open incidents -> exactly the lookback window",
           revel.days_to_check(ctx, cfgr["revel"]) == [date(2026, 11, 26)])
     check("default re-check horizon is 35 days", mcfg.DEFAULTS["revel"]["recheck_open_max_days"] == 35)
+    # per-store-day confirmed closures: no-data for exactly the listed store-days,
+    # only with a complete business confirmation AND supporting source evidence
+    fake_cs.stores = {D: [bd(6, "LCF Katy", "FAIL", "no_data", None, ["no orders"]),
+                          bd(15, "LCF Shepherd", "FAIL", "payment_timing", "+1.00%",
+                             ["sales reconciliation off by +1.00% ($+50.00); tolerance ±0.5%"]),
+                          bd(36, "LCF Missouri City", "FAIL", "no_data", None, ["no orders"])]}
+    cfgs = make_cfg(revel={"lookback_days": 1}, closures={"store_days": {D: {
+        "6": closure(by="GM Katy"), "40": closure(), "15": closure("listed, not a no-data verdict")}}})
+    ctx = engine.Context(cfgs, Store(":memory:"), ct(2026, 11, 23, 10, 0), "data", pg_connect=lambda: pg)
+    res = {(r.check, r.store_id): r for r in revel.reconciliation(ctx)}
+    check("Revel closure: confirmed + supported no-data verdict ACCEPTED, names who confirmed",
+          res[("sales_reconciliation", 6)].state == "ACCEPTED"
+          and "confirmed by GM Katy" in res[("sales_reconciliation", 6)].title)
+    check("Revel closure: a listed store with no row at all ACCEPTED",
+          res[("sales_reconciliation", 40)].state == "ACCEPTED")
+    check("Revel closure never accepts a payment-timing (or any non-no-data) verdict",
+          res[("sales_reconciliation", 15)].state == FAIL
+          and res[("sales_reconciliation", 15)].category == "payment_timing")
+    check("Revel: an unlisted store with no data on the same date stays HIGH",
+          res[("sales_reconciliation", 36)].severity == HIGH
+          and res[("sales_reconciliation", 36)].category == "no_data")
+    for label, evrow in (("Revel not synced past the date", closure_ev(revel_synced_past_date=False)),
+                         ("trading orders after the cutoff", closure_ev(revel_real_orders=3,
+                                                                        revel_trading_orders=3)),
+                         ("stored HME figures", closure_ev(hme_stored_rows=1))):
+        CLOSURE_EV.update({6: evrow, 40: evrow})
+        res = {(r.check, r.store_id): r for r in revel.reconciliation(ctx)}
+        check(f"Revel closure NOT accepted when contradicted: {label}",
+              res[("sales_reconciliation", 6)].state == FAIL
+              and res[("sales_reconciliation", 6)].severity == HIGH
+              and res[("sales_reconciliation", 40)].state == FAIL
+              and res[("sales_reconciliation", 6)].evidence.get("closure_not_accepted"))
+    CLOSURE_EV.clear()
+    CLOSURE_EV[6] = closure_ev(revel_real_orders=1, revel_first_order_local="2026-11-23 00:36:00")
+    res = {(r.check, r.store_id): r for r in revel.reconciliation(ctx)}
+    check("Revel closure: only a previous-night tail before the cutoff -> still ACCEPTED",
+          res[("sales_reconciliation", 6)].state == "ACCEPTED")
+    CLOSURE_EV.clear()
+    for label, rec in (("bare string (no confirmation)", "Thanksgiving"),
+                       ("no confirmed_by", {"reason": "x", "confirmed_at": "2026-11-29"}),
+                       ("unparseable confirmed_at", closure(at="yesterday"))):
+        cfgb = make_cfg(revel={"lookback_days": 1}, closures={"store_days": {D: {"6": rec}}})
+        ctx = engine.Context(cfgb, Store(":memory:"), ct(2026, 11, 23, 10, 0), "data",
+                             pg_connect=lambda: pg)
+        res = {(r.check, r.store_id): r for r in revel.reconciliation(ctx)}
+        check(f"Revel closure without business confirmation ({label}) -> FAIL HIGH",
+              res[("sales_reconciliation", 6)].state == FAIL
+              and res[("sales_reconciliation", 6)].severity == HIGH)
+    cfgo = make_cfg(revel={"lookback_days": 1}, closures={"store_days": {
+        "2026-11-24": {"6": closure()}, D: {"7": closure()}}})
+    ctx = engine.Context(cfgo, Store(":memory:"), ct(2026, 11, 23, 10, 0), "data", pg_connect=lambda: pg)
+    res = {(r.check, r.store_id): r for r in revel.reconciliation(ctx)}
+    check("Revel closure for another date / another store -> FAIL",
+          res[("sales_reconciliation", 6)].state == FAIL)
 finally:
     revel._chat_sql = orig
 
@@ -497,8 +565,14 @@ def run_row(rid, ok_, failed=(), finished=None, status="partial"):
             "finished_at": finished, "loader_version": "hme_load/1.7.0"}
 
 
-def hme_pg(runs, trust, store_res):
-    return FakePG([("FROM hme_ingest_run", runs), ("FROM hme_store_mapping m", MAPPED),
+def hme_pg(runs, trust, store_res, scoped=(), all_res=None, daily=(), evidence=None):
+    """Routes for hme.days(). Marked queries first: the generic needles also match them.
+    all_res defaults to store_res (every result row the network run recorded)."""
+    ev = evidence if callable(evidence) else (lambda p: [evidence or closure_ev()])
+    return FakePG([("hme_scoped_runs", list(scoped)),
+                   ("hme_all_store_results", list(store_res if all_res is None else all_res)),
+                   ("hme_daily_rows", list(daily)), ("closure_evidence", ev),
+                   ("FROM hme_ingest_run", runs), ("FROM hme_store_mapping m", MAPPED),
                    ("FROM v_hme_store_day_trust_llm", trust),
                    ("FROM hme_store_ingest_result r", store_res)])
 
@@ -590,6 +664,343 @@ run(cfga, st, ct(2026, 11, 24, 11, 0), hspec, pg_connect=lambda: pg)
 check("accepted HME date -> ACCEPTED, no incident", not active(st))
 ctx = engine.Context(cfgh, Store(":memory:"), ct(2026, 11, 24, 5, 0), "data", pg_connect=lambda: hme_pg([], [], []))
 check("before 06:30 on D+1: PENDING, no verdict", all(r.state == PENDING for r in hme.days(ctx)))
+
+print("4b. HME: proven store-scoped repair, confirmed closures, aged-out re-check (Thanksgiving 2026)")
+# Modelled on production 2026-11-26: network run 605 failed ONLY the per-store Trend
+# check naming Airtex (HME 26); Nederland (HME 15, est 26) and Pasadena (HME 16,
+# est 20) returned NO_DATA; store-scoped run 609 (--only-store 26) reloaded Airtex
+# 72/72 and reconciled; run 608 was a dry-run for store 15 (failed audit row, no
+# store results). Synthetic store figures except Airtex's.
+D26, S26 = date(2026, 11, 26), "2026-11-26"
+NET_FIN = ct(2026, 11, 27, 5, 49)
+NUM = {m["establishment_id"]: m["hme_store_number"] for m in MAPPED}
+TREND = "trend_total_cars_matches_pa_total_orders_per_store"
+GOAL = "goal_d_matches_pa_threshold"
+cfg26 = make_cfg(hme={"lookback_days": 2})
+NOW26 = ct(2026, 11, 28, 19, 30)                  # after run 609
+
+
+def checks26(trend_stores=("26",), trend_obs=None, extra=()):
+    ts = list(trend_stores)
+    return [chk("pa_total_orders_vs_outliers_car_departures", True, observed=513, expected=513),
+            chk("store_rows_sum_vs_source_total", True),
+            chk(TREND, not ts, stores=ts, observed=len(ts) if trend_obs is None else trend_obs,
+                expected=0),
+            chk(GOAL, True, stores=[], observed=0, expected=0), *extra]
+
+
+def net_run(rid=605, checks=None, finished=NET_FIN, ok=False):
+    return {"run_id": rid, "business_date": D26, "attempt": 2, "status": "partial",
+            "reconciliation_ok": ok, "reconciliation_detail": {"checks": checks or checks26()},
+            "store_count": 11, "verified_store_count": 9, "started_at": finished - timedelta(minutes=6),
+            "finished_at": finished, "loader_version": "hme_load/1.7.0"}
+
+
+def scoped_run(rid=609, stores=("26",), started=ct(2026, 11, 28, 18, 56), status="succeeded",
+               recon=True, fresh=True, bd_=D26, checks=None):
+    return {"run_id": rid, "business_date": bd_, "status": status, "reconciliation_ok": recon,
+            "reconciliation_detail": {"checks": checks if checks is not None else checks26(())},
+            "store_scope": list(stores), "started_at": started,
+            "finished_at": started + timedelta(minutes=6), "freshness_ok": fresh,
+            "tenant_scope_ok": True}
+
+
+def res_row(rid, est, status="SUCCESS", reason="OK", num=None, bd_=D26):
+    return {"run_id": rid, "business_date": bd_, "establishment_id": est,
+            "hme_store_number": num if num is not None else NUM[est], "status": status,
+            "reason_code": reason, "detail": {}}
+
+
+def net_results(over=None):
+    base = {32: ("PARTIAL", "RECONCILIATION_MISMATCH"), 26: ("FAILED", "NO_DATA"),
+            20: ("FAILED", "NO_DATA")}
+    base.update(over or {})
+    return [res_row(605, e, *base.get(e, ("SUCCESS", "OK"))) for e in NUM if base.get(e) != "absent"]
+
+
+def daily26(airtex=(609, 72, 72), skip=(26, 20)):
+    out = []
+    for e, n in NUM.items():
+        if e in skip:
+            continue
+        rid, o, c = airtex if e == 32 else (605, 50, 50)
+        out.append({"hme_store_number": n, "business_date": D26, "run_id": rid,
+                    "total_orders": o, "total_cars": c})
+    return out
+
+
+def trust26(missing=(26, 20), bad=()):
+    return [{"establishment_id": e, "business_date": D26,
+             "trust_status": "UNVERIFIED" if e in bad else "VERIFIED",
+             "store_result_status": "PARTIAL" if e in bad else "SUCCESS",
+             "store_result_reason": "RECONCILIATION_MISMATCH" if e in bad else "OK"}
+            for e in NUM if e not in missing]
+
+
+REPAIR = [scoped_run(), scoped_run(608, ("15",), ct(2026, 11, 28, 18, 49), status="failed",
+                                   recon=None, checks=[])]
+REPAIR_RES = [res_row(609, 32)]
+
+
+def scen(net=None, scoped=None, latest_res=None, extra_res=(), daily=None, trust=None,
+         cfg=None, evidence=None, now=NOW26, runs=None):
+    latest_res = net_results() if latest_res is None else latest_res
+    pg = hme_pg(runs if runs is not None else [net or net_run()],
+                trust26() if trust is None else trust, latest_res,
+                scoped=REPAIR if scoped is None else scoped,
+                all_res=latest_res + (REPAIR_RES if scoped is None else []) + list(extra_res),
+                daily=daily26() if daily is None else daily, evidence=evidence)
+    ctx = engine.Context(cfg or cfg26, Store(":memory:"), now, "data", pg_connect=lambda: pg)
+    res = {(r.check, r.store_id): r for r in hme.days(ctx) if r.business_date == S26}
+    return res, pg
+
+
+def day26(res):
+    return res[("day_reconciliation", None)]
+
+
+# ── proven store-scoped repair ──────────────────────────────────────────────
+res, pg = scen()
+d = day26(res)
+check("Airtex 11-26: run 605 failed only Trend for HME 26; scoped run 609 proven -> day OK",
+      d.state == OK and "store-scoped repair" in d.title
+      and d.evidence.get("repaired_hme_stores") == {"26": 609}, (d.state, d.actual, d.evidence))
+check("... Airtex store-day OK; Nederland + Pasadena still HIGH no_data (no closure on file)",
+      res[("store_day_trust", 32)].state == OK
+      and all(res[("store_day_trust", e)].state == FAIL and res[("store_day_trust", e)].severity == HIGH
+              and res[("store_day_trust", e)].category == "no_data" for e in (26, 20)))
+check("... the failed dry-run audit row (run 608, store 15) neither helps nor blocks",
+      "15" not in d.evidence["repaired_hme_stores"])
+check("... the monitor only reads (every statement is a SELECT; original runs untouched)",
+      all(q.lstrip().split("*/")[-1].lstrip().upper().startswith(("SELECT", "WITH"))
+          for q in pg.executed), [q[:60] for q in pg.executed])
+
+
+def day_fails(label, **kw):
+    r, _ = scen(**kw)
+    dd = day26(r)
+    check(label, dd.state == FAIL and dd.severity == HIGH
+          and dd.evidence.get("scoped_repair_not_accepted"), (dd.state, dd.title, dd.evidence))
+    return dd
+
+
+# store already VERIFIED before the failed network run (its own result there is OK)
+day_fails("store already VERIFIED before the failed run (network result OK, repair earlier) -> FAIL",
+          latest_res=net_results({32: ("SUCCESS", "OK")}),
+          scoped=[scoped_run(600, started=ct(2026, 11, 26, 20, 0))], extra_res=[res_row(600, 32)],
+          daily=daily26(airtex=(600, 72, 72)))
+day_fails("store VERIFIED in the network run although the check names it (inconsistent) -> FAIL",
+          latest_res=net_results({32: ("SUCCESS", "OK")}))
+day_fails("recovery STARTED before the failed network run finished -> FAIL",
+          scoped=[scoped_run(604, started=NET_FIN - timedelta(minutes=1))],
+          extra_res=[res_row(604, 32)], daily=daily26(airtex=(604, 72, 72)))
+day_fails("recovery for the wrong business date (11-25) -> FAIL",
+          scoped=[scoped_run(609, bd_=date(2026, 11, 25))],
+          extra_res=[res_row(609, 32, bd_=date(2026, 11, 25))])
+day_fails("failed check names an unmapped store (repair for it too) -> FAIL",
+          net=net_run(checks=checks26(("999",))), scoped=[scoped_run(stores=("999",))],
+          extra_res=[res_row(609, 99, num="999")])
+day_fails("repair run status PARTIAL -> FAIL", scoped=[scoped_run(status="partial")],
+          extra_res=REPAIR_RES)
+day_fails("repair run did not reconcile -> FAIL",
+          scoped=[scoped_run(recon=False, checks=checks26(("26",)))], extra_res=REPAIR_RES)
+day_fails("repair run not fresh (freshness_ok false) -> FAIL", scoped=[scoped_run(fresh=False)],
+          extra_res=REPAIR_RES)
+day_fails("repair's own store result PARTIAL (UNVERIFIED data) -> FAIL", scoped=[scoped_run()],
+          extra_res=[res_row(609, 32, "PARTIAL", "RECONCILIATION_MISMATCH")])
+day_fails("trust view still UNVERIFIED for the store -> FAIL", trust=trust26(bad=(32,)))
+day_fails("repair run lacks the originally failed check -> FAIL",
+          scoped=[scoped_run(checks=[c for c in checks26(()) if c["check"] != TREND])],
+          extra_res=REPAIR_RES)
+two = checks26(("26", "1"))
+day_fails("two failed stores, only one repaired -> FAIL",
+          net=net_run(checks=two),
+          latest_res=net_results({40: ("PARTIAL", "RECONCILIATION_MISMATCH")}))
+r, _ = scen(net=net_run(checks=two),
+            latest_res=net_results({40: ("PARTIAL", "RECONCILIATION_MISMATCH")}),
+            scoped=[scoped_run(), scoped_run(610, ("1",), ct(2026, 11, 28, 19, 5))],
+            extra_res=[res_row(609, 32), res_row(610, 40)],
+            daily=[{**x, "run_id": 610} if x["hme_store_number"] == "1" else x for x in daily26()])
+check("... both failed stores repaired by their own scoped runs -> OK",
+      day26(r).state == OK and day26(r).evidence["repaired_hme_stores"] == {"1": 610, "26": 609})
+day_fails("network-total check failed (no store list) -> FAIL",
+          net=net_run(checks=checks26(extra=(chk("pa_total_orders_vs_outliers_car_departures",
+                                                 False, observed=511, expected=513),))))
+day_fails("a non-per-store check that happens to carry a store list -> FAIL",
+          net=net_run(checks=checks26(extra=(chk("store_rows_sum_vs_source_total", False,
+                                                 stores=["26"]),))))
+day_fails("check names one store but observed says 2 differed (inconsistent) -> FAIL",
+          net=net_run(checks=checks26(("26",), trend_obs=2)))
+day_fails("a later UNRELATED successful scoped run (Rosenberg) is not Airtex's repair -> FAIL",
+          scoped=[scoped_run(610, ("1",))], extra_res=[res_row(610, 40)])
+day_fails("a later scoped run for the store failed (contradicts the repair) -> FAIL",
+          scoped=[scoped_run(), scoped_run(611, started=ct(2026, 11, 28, 19, 10), status="partial")],
+          extra_res=[res_row(609, 32), res_row(611, 32, "PARTIAL", "RECONCILIATION_MISMATCH")])
+day_fails("stored figures not written by the repair run -> FAIL", daily=daily26(airtex=(605, 72, 70)))
+day_fails("repaired figures do not satisfy the failed condition (cars 72 vs orders 70) -> FAIL",
+          daily=daily26(airtex=(609, 70, 72)))
+day_fails("a NEWER network run fails again after the repair -> FAIL (repair predates it)",
+          runs=[net_run(), net_run(612, finished=ct(2026, 11, 28, 19, 20))],
+          latest_res=[{**x, "run_id": 612} for x in net_results()])
+
+class DenyDaily(FakePG):
+    def cursor(self, cursor_factory=None):
+        cur = FakeCursor(self)
+        orig = cur.execute
+
+        def ex(sql, params=None):
+            if "hme_daily_rows" in sql:
+                raise PermissionError("permission denied for table hme_store_daily")
+            return orig(sql, params)
+        cur.execute = ex
+        return cur
+
+
+pgd = hme_pg([net_run()], trust26(), net_results(), scoped=REPAIR,
+             all_res=net_results() + REPAIR_RES, daily=daily26())
+pgd.__class__ = DenyDaily
+ctx = engine.Context(cfg26, Store(":memory:"), NOW26, "data", pg_connect=lambda: pgd)
+rd = {(r.check, r.store_id): r for r in hme.days(ctx) if r.business_date == S26}
+check("stored figures unreadable (no SELECT on hme_store_daily) -> day stays FAIL, no crash, "
+      "store verdicts still produced",
+      rd[("day_reconciliation", None)].state == FAIL
+      and "not readable" in rd[("day_reconciliation", None)].evidence["scoped_repair_not_accepted"]
+      and rd[("store_day_trust", 32)].state == OK and len(rd) == 12)
+
+# through the engine: the open day incident resolves; the no-data store-days stay open
+st = Store(":memory:")
+pg0 = hme_pg([net_run()], trust26(bad=(32,)), net_results(), scoped=[], daily=daily26((605, 70, 72)))
+run(cfg26, st, ct(2026, 11, 27, 11, 0), hspec, pg_connect=lambda: pg0)
+dk26 = dedup_key("hme", "day_reconciliation", None, S26)
+k26 = lambda e: dedup_key("hme", "store_day_trust", e, S26)  # noqa: E731
+a = active(st)
+check("engine, before the repair: day HIGH + Airtex mismatch + Nederland/Pasadena no_data open",
+      a[dk26]["severity"] == HIGH and a[k26(32)]["category"] == "store_reconciliation_mismatch"
+      and {k26(26), k26(20)} <= set(a))
+pg1 = hme_pg([net_run()], trust26(), net_results(), scoped=REPAIR,
+             all_res=net_results() + REPAIR_RES, daily=daily26())
+run(cfg26, st, NOW26, hspec, pg_connect=lambda: pg1)
+a = active(st)
+check("engine, after run 609: day + Airtex incidents RESOLVE; Nederland/Pasadena stay OPEN HIGH",
+      dk26 not in a and k26(32) not in a and a[k26(26)]["severity"] == HIGH
+      and a[k26(20)]["severity"] == HIGH)
+
+# ── business-confirmed closures (HME) ───────────────────────────────────────
+def cl_cfg(days):
+    return make_cfg(hme={"lookback_days": 2}, closures={"store_days": days})
+
+
+CL = cl_cfg({S26: {"26": closure(by="GM Nederland"), "20": closure(by="GM Pasadena")}})
+r, _ = scen(cfg=CL)
+check("closure: exact confirmed store-day + HME NO_DATA + sources show no trading -> ACCEPTED",
+      r[("store_day_trust", 26)].state == ACCEPTED
+      and "confirmed by GM Nederland" in r[("store_day_trust", 26)].title)
+r, _ = scen(cfg=CL, latest_res=net_results({20: "absent"}),
+            evidence=lambda p: [closure_ev(revel_real_orders=1,
+                                           revel_first_order_local="2026-11-26 00:36:00")
+                                if p["est"] == 20 else closure_ev()])
+check("closure: no HME result at all in a run that covered the day + Revel tail only -> ACCEPTED",
+      r[("store_day_trust", 20)].state == ACCEPTED, r[("store_day_trust", 20)])
+r, _ = scen(cfg=CL, runs=[], latest_res=[], scoped=[], daily=[], trust=[])
+check("closure: no network run covered the day -> NOT accepted",
+      r[("store_day_trust", 26)].state != ACCEPTED)
+
+
+def hme_closure_fails(label, est, category=None, **kw):
+    r, _ = scen(**kw)
+    x = r[("store_day_trust", est)]
+    check(label, x.state == FAIL and x.state != ACCEPTED
+          and (category is None or x.category == category), (x.state, x.category, x.evidence))
+    return x
+
+
+hme_closure_fails("closure + NO_ACCESS -> FAIL no_access", 26, "no_access", cfg=CL,
+                  latest_res=net_results({26: ("FAILED", "NO_ACCESS")}))
+hme_closure_fails("closure + INGEST_ERROR -> FAIL ingest_error", 26, "ingest_error", cfg=CL,
+                  latest_res=net_results({26: ("FAILED", "INGEST_ERROR")}))
+hme_closure_fails("closure + an earlier NO_ACCESS in another run (latest NO_DATA) -> FAIL", 26,
+                  cfg=CL, extra_res=[res_row(608, 26, "FAILED", "NO_ACCESS")])
+x = hme_closure_fails("closure + reconciliation mismatch (Airtex before repair) -> FAIL", 32,
+                      "store_reconciliation_mismatch",
+                      cfg=cl_cfg({S26: {"32": closure()}}), scoped=[], trust=trust26(bad=(32,)),
+                      daily=daily26((605, 70, 72)))
+hme_closure_fails("closure + NO_DATA result but HME figures stored for the store-day -> FAIL", 26,
+                  "no_data", cfg=CL, evidence=closure_ev(hme_stored_rows=1))
+r, _ = scen(cfg=cl_cfg({S26: {"6": closure()}}),
+            evidence=closure_ev(hme_stored_rows=1, revel_real_orders=80, revel_trading_orders=80))
+check("closure on a store with VERIFIED positive HME data + Revel trading -> WARNING "
+      "closure_contradicted, never ACCEPTED",
+      r[("store_day_trust", 6)].state == FAIL and r[("store_day_trust", 6)].severity == WARNING
+      and r[("store_day_trust", 6)].category == "closure_contradicted")
+r, _ = scen(cfg=cl_cfg({S26: {"14": closure()}}), evidence=closure_ev(hme_stored_rows=1))
+check("closure on a store with VERIFIED figures, no Revel trading -> OK (figures stand, not ACCEPTED)",
+      r[("store_day_trust", 14)].state == OK)
+hme_closure_fails("closure + Revel trading orders after the cutoff -> FAIL", 26, "no_data", cfg=CL,
+                  evidence=closure_ev(revel_real_orders=40, revel_trading_orders=40))
+hme_closure_fails("closure + Revel not synced past the date (absence unproven) -> FAIL", 26,
+                  "no_data", cfg=CL, evidence=closure_ev(revel_synced_past_date=False))
+
+
+def boom(p):
+    raise RuntimeError("statement timeout")
+
+
+hme_closure_fails("closure evidence query fails -> FAIL closed", 26, "no_data", cfg=CL, evidence=boom)
+hme_closure_fails("closure for ANOTHER store (Nederland) does not cover Pasadena -> FAIL", 20,
+                  "no_data", cfg=cl_cfg({S26: {"26": closure()}}))
+hme_closure_fails("closure for ANOTHER date does not cover 11-26 -> FAIL", 26, "no_data",
+                  cfg=cl_cfg({"2026-11-27": {"26": closure()}}))
+for label, rec in (("bare string", "Thanksgiving (GM confirmed)"),
+                   ("missing confirmed_by", {"reason": "Thanksgiving", "confirmed_at": "2026-11-29"}),
+                   ("empty confirmed_at", closure(at=" "))):
+    hme_closure_fails(f"closure without business confirmation ({label}) -> FAIL", 26, "no_data",
+                      cfg=cl_cfg({S26: {"26": rec}}))
+_, pgc = scen(cfg=CL)
+check("closures never write or fabricate rows (read-only SELECTs only)",
+      not any(w in q.upper() for q in pgc.executed for w in ("INSERT", "UPDATE", "DELETE")))
+
+# ── aged-out open HME incidents are re-checked with the same verdict code ──
+st = Store(":memory:")
+pg0 = hme_pg([net_run()], trust26(bad=(32,)), net_results(), scoped=[], daily=daily26((605, 70, 72)))
+cfg1 = make_cfg(hme={"lookback_days": 1})
+run(cfg1, st, ct(2026, 11, 27, 11, 0), hspec, pg_connect=lambda: pg0)
+ctx = engine.Context(cfg1, st, ct(2026, 12, 1, 11, 0), "data", pg_connect=lambda: pg0)
+check("days_to_check = window + the aged-out day of an open HME incident",
+      hme.days_to_check(ctx, cfg1["hme"]) == [date(2026, 11, 30), D26],
+      hme.days_to_check(ctx, cfg1["hme"]))
+run(cfg1, st, ct(2026, 12, 1, 11, 0), hspec, pg_connect=lambda: pg1)
+a = active(st)
+check("aged-out day repaired later RESOLVES; still-missing store-days stay OPEN",
+      dk26 not in a and k26(32) not in a and k26(26) in a and k26(20) in a)
+ctx = engine.Context(make_cfg(hme={"lookback_days": 1, "recheck_open_max_days": 3}), st,
+                     ct(2026, 12, 1, 11, 0), "data", pg_connect=lambda: pg1)
+check("beyond hme.recheck_open_max_days: not re-checked (bounded work)",
+      hme.days_to_check(ctx, ctx.cfg["hme"]) == [date(2026, 11, 30)])
+check("default HME re-check horizon is 35 days", mcfg.DEFAULTS["hme"]["recheck_open_max_days"] == 35)
+
+# ── closure config validation ──
+bad_closures = ({"2026-13-40": {"6": closure()}}, {"2026-11-26": {"Katy": closure()}},
+                {"2026-11-26": {"6": "Thanksgiving (GM confirmed)"}},
+                {"2026-11-26": {"6": {**closure(), "reason": "  "}}},
+                {"2026-11-26": {"6": {"reason": "x", "confirmed_at": "2026-11-29"}}},
+                {"2026-11-26": {"6": closure(at="last week")}},
+                {"2026-11-26": {"6": {**closure(), "suppress": "yes"}}},
+                {"2026-11-26": {}}, {"2026-11-26": "all"})
+rejected = 0
+for bc in bad_closures:
+    try:
+        mcfg.validate(mcfg._merge(mcfg.DEFAULTS, {"closures": {"store_days": bc}}))
+    except ValueError:
+        rejected += 1
+check("closures: bad date / id / bare string / empty or missing field / bad timestamp / "
+      "unknown key / empty day rejected", rejected == len(bad_closures), rejected)
+mcfg.validate(mcfg._merge(mcfg.DEFAULTS, {"closures": {"store_days": {S26: {"26": closure()}}}}))
+check("closures: a complete confirmed record validates", True)
+try:
+    mcfg.validate(mcfg._merge(mcfg.DEFAULTS, {"closures": {"trading_cutoff_local": "25:00"}}))
+    check("closures: bad trading_cutoff_local rejected", False)
+except ValueError:
+    check("closures: bad trading_cutoff_local rejected", True)
 
 # ═══════════════════════════════════════════════════════════════════════════
 print("5. R365: week coverage, store gaps, financial period coverage")
