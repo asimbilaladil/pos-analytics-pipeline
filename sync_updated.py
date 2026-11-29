@@ -909,6 +909,19 @@ def run_establishment_updated(context, conn, est_id: int, run_id: str, modifier_
         log.error("  [items_self_heal] est=%s FAILED: %s", est_id, exc)
         report["items_self_heal"] = {"error": str(exc)}
 
+    # Completeness sweep (off unless REVEL_COMPLETENESS_SWEEP_DAYS > 0): re-reads
+    # the trailing days by created_date and repairs records Revel exposed late
+    # without moving their updated_date (see revel_completeness.py). Isolated
+    # like every other step: a failure is logged and never fails the store.
+    try:
+        import revel_completeness
+        report["completeness"] = revel_completeness.completeness_sweep(
+            context, conn, est_id, run_id, modifier_cache, target=target)
+    except Exception as exc:
+        conn.rollback()
+        log.error("  [completeness] est=%s FAILED: %s", est_id, exc)
+        report["completeness"] = {"error": str(exc)}
+
     return report
 
 
