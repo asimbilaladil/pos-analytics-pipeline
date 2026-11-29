@@ -153,6 +153,68 @@ export interface MonitorOverview {
   /** Authoritative store list per store-level source (from the checks' own mapping
    *  reads). null = not known yet: missing cells are UNKNOWN, never N/A. */
   coverage?: Partial<Record<StoreSource, MonitorCoverage | null>>
+  /** PR #52: Revel dimensions kept apart (absent on older servers). */
+  revel_axes?: RevelAxes
+}
+
+// ── Revel status axes (PR #52) ──────────────────────────────────────────────
+export type TechState = 'HEALTHY' | 'DEGRADED' | 'FAILED' | 'UNKNOWN'
+export type FreshState = 'FRESH' | 'STALE' | 'PENDING' | 'UNKNOWN'
+export type CompletenessStatus = 'VERIFIED' | 'REPAIRED_VERIFIED' | 'PARTIAL' | 'NEEDS_REVIEW'
+  | 'RETRY_EXHAUSTED' | 'SOURCE_INCOMPLETE' | 'NOT_VERIFIED'
+export type FinancialStatus = 'RECONCILED' | 'PAYMENT_TIMING_REVIEW' | 'OPEN_TICKET' | 'MISMATCH'
+  | 'NO_DATA' | 'PENDING' | 'UNKNOWN'
+
+export interface RevelCompleteness {
+  status: CompletenessStatus
+  reason?: string | null
+  raw_status?: string
+  sweep_id?: number
+  run_id?: string
+  window_start?: string | null
+  window_end?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  last_verified_at?: string | null
+  orders_repaired?: number
+  payments_repaired?: number
+  missing?: number
+  stale_records?: number
+  pending_repairs?: number
+  unresolved_payments?: number
+  attempts?: number
+  older_unresolved?: { sweep_id: number; run_id: string; status: string; started_at: string; reason: string | null }[]
+}
+
+export interface RevelStoreAxes {
+  technical: TechState
+  connectivity: TechState
+  freshness: FreshState
+  technical_detail: { reason: string | null; last_success_at: string | null; last_attempt_at: string | null; window_end: string | null }
+  completeness: RevelCompleteness
+  financial: FinancialStatus
+  financial_dates: string[]
+  exceptions: { financial: number; business: number; total: number; worst_severity: Severity | null; incident_ids: string[] }
+  other_incident_ids: string[]
+}
+
+export interface RevelAxes {
+  stores: Record<string, RevelStoreAxes>
+  summary: {
+    stores: number
+    sync_healthy: number
+    sync_failed: number
+    sync_unknown: number
+    completeness_verified: number
+    completeness_attention: number
+    completeness_not_verified: number
+    completeness_as_of: string | null
+    completeness_available: boolean
+    financial_exceptions: number
+    financial_network_level: number
+    business_exceptions: number
+    business_by_source: Record<string, number>
+  }
 }
 
 export type StoreSource = 'revel' | 'hme' | 'r365'

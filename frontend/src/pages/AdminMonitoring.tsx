@@ -9,7 +9,7 @@ import {
   type Filters, type IncidentGroup, type Section, type SortKey, type StatusFilter, type VisibleGroup,
 } from '../lib/monitoringView'
 import {
-  Badge, GroupDetail, GroupRow, IncidentDetailView, SourceFreshness, StoreMatrix, SummaryStrip, when,
+  Badge, GroupDetail, GroupRow, IncidentDetailView, RevelOverview, SourceFreshness, StoreMatrix, SummaryStrip, when,
 } from '../components/monitoring/parts'
 
 /**
@@ -174,7 +174,9 @@ export function AdminMonitoring({ onBack, onSignedOut }: { onBack: () => void; o
         <div className="mx-auto w-full max-w-[1440px] space-y-4 px-3 py-4 sm:px-6">
           <SummaryStrip ov={ov} groups={openGroups} />
           <SourceFreshness ov={ov} />
-          <StoreMatrix ov={ov} selected={filters.storeId} onSelect={pickStore} />
+          <RevelOverview ov={ov} />
+          <StoreMatrix ov={ov} selected={filters.storeId} onSelect={pickStore}
+            onOpenIncident={(id) => { setTab('incidents'); openIncident(id); incidentsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }} />
 
           <section ref={incidentsRef} aria-label="Incidents"
             className="grid scroll-mt-4 grid-cols-1 overflow-hidden rounded-xl border border-line bg-white shadow-card lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)]">

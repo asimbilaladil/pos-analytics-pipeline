@@ -74,7 +74,7 @@ DDL = """
 DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;
 CREATE TABLE establishments (id int PRIMARY KEY, name text, active bool DEFAULT true);
 CREATE TABLE sync_state (establishment_id int, resource text, last_success_at timestamptz,
-                         window_end timestamptz, status text);
+                         window_end timestamptz, status text, updated_at timestamptz);
 CREATE TABLE orders_v2 (id bigint PRIMARY KEY, establishment_id int, created_date timestamptz);
 CREATE TABLE v_orders_classified (id bigint, establishment_id int, txn_class text,
     final_total numeric, item_count int, business_date date, closed bool,
@@ -109,12 +109,17 @@ CREATE TABLE ayg_business_periods (fiscal_year int, period_number int, period_la
                                    start_date date, end_date date);
 CREATE TABLE r365_financial_ingest_run (id bigint, requested_fiscal_year int,
     requested_period_number int, target_kind text, status text, completed_at timestamptz,
-    reconciliation_ok bool, source_sync_stale bool, source_last_sync_at timestamptz, error_code text);
+    reconciliation_ok bool, source_sync_stale bool, source_last_sync_at timestamptz, error_code text,
+    trigger text, rows_changed int, rows_deleted int, transaction_rows_changed int,
+    transaction_rows_deleted int, started_at timestamptz);
 CREATE TABLE chat_jobs (id bigint, status text, error_code text, created_at timestamptz,
                         started_at timestamptz, completed_at timestamptz, question text);
 CREATE TABLE chat_query_log (id bigint, asked_at timestamptz, error text, steps jsonb, question text);
 """
 cur.execute(DDL)
+# The completeness-sweep table and the monitor's narrow view, from the real migrations.
+for mig in ("66_revel_completeness_sweep.sql", "67_monitor_revel_completeness_view.sql"):
+    cur.execute(open(os.path.join(ROOT, "migrations", mig)).read())
 ro, mon = os.environ["DB_RO_USER"], os.environ["MONITOR_DB_USER"]
 cur.execute(f"GRANT USAGE ON SCHEMA public TO {ro}")
 cur.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {ro}")

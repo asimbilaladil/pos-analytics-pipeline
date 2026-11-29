@@ -80,9 +80,48 @@ dashboard shows the message; it never renders an empty all-clear.
   // the monitor's source_status. null = not known yet (cells then show UNKNOWN, never N/A).
   "coverage": {"hme": {"basis": "mapping", "as_of": "...", "store_ids": [6, 7, ...],
                        "stores": [{"id": 6, "name": "LCF Katy"}, ...]},
-               "revel": {...}, "r365": null}
+               "revel": {...}, "r365": null},
+  // PR #52 (docs/REVEL_STATUS_AXES_PROPOSAL.md): Revel dimensions kept apart. ADDITIVE --
+  // every key above, including each source's and cell's legacy "state", is unchanged.
+  "revel_axes": {
+    "stores": {"26": {
+      "technical": "HEALTHY",            // HEALTHY | DEGRADED | FAILED | UNKNOWN: sync evidence ONLY
+      "connectivity": "HEALTHY",         // did the last orders_v2/payments_v2 sync attempts succeed
+      "freshness": "FRESH",              // FRESH | STALE | PENDING | UNKNOWN: age of the last success
+      "technical_detail": {"reason": null, "last_success_at": "...", "last_attempt_at": "...", "window_end": "..."},
+      "completeness": {"status": "REPAIRED_VERIFIED",   // VERIFIED | REPAIRED_VERIFIED | PARTIAL | NEEDS_REVIEW |
+                       "reason": null,                  // RETRY_EXHAUSTED | SOURCE_INCOMPLETE | NOT_VERIFIED
+                       "run_id": "20261129T174018Z", "window_start": "...", "window_end": "...",
+                       "started_at": "...", "finished_at": "...", "last_verified_at": "...",
+                       "orders_repaired": 1, "payments_repaired": 0, "pending_repairs": 0, "...": "..."},
+      "financial": "NO_DATA",            // RECONCILED | PAYMENT_TIMING_REVIEW | OPEN_TICKET | MISMATCH |
+                                         // NO_DATA | PENDING | UNKNOWN (worst open reconciliation incident)
+      "financial_dates": ["2026-11-26", "2026-11-27"],
+      "exceptions": {"financial": 0, "business": 2, "total": 2, "worst_severity": "HIGH",
+                     "incident_ids": ["...", "..."]},
+      "other_incident_ids": []}},       // technical / completeness incidents of the store
+    "summary": {"stores": 12, "sync_healthy": 12, "completeness_verified": 12,
+                "completeness_as_of": "...", "completeness_available": true,
+                "financial_exceptions": 10, "business_exceptions": 5,
+                "business_by_source": {"revel": 3, "hme": 2}, "...": "..."}}
 }
 ```
+
+`revel_axes` rules (monitoring/axes.py):
+
+- **Technical** comes only from `sync_state` evidence recorded by `revel.freshness`
+  (per-store `stores_sync` in the Revel source status). A reconciliation incident never
+  changes it. A stale monitor check gives UNKNOWN, never HEALTHY.
+- **Completeness** comes only from the persisted sweep verdicts recorded by
+  `revel.completeness`. Absent, unavailable, or older than `completeness_max_age_hours`
+  (26 h) is NOT_VERIFIED. A newer VERIFIED run does not verify an earlier PARTIAL repair.
+  A successful regular sync is never used as completeness evidence.
+- **Financial** is the worst open `sales_reconciliation` / `network_reconciliation` incident,
+  using the same chat_sql verdict, the same ±0.5% and the same severities. With none open,
+  the newest evaluated day decides (RECONCILED only if every result is OK/ACCEPTED).
+- **Exceptions:** business = categories `no_data`, `open_unpaid_tickets` (Revel and HME);
+  financial = every other Revel reconciliation incident. Nothing is hidden: every open
+  incident stays in `open_incidents` with its original id and severity.
 
 ## 2. Future: a read-only status API for n8n (designed here, NOT built)
 

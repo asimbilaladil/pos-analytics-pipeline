@@ -57,6 +57,7 @@ def registry() -> list[CheckSpec]:
         CheckSpec("revel.freshness", ("data",), revel.freshness, needs_pg=True),
         CheckSpec("revel.reconciliation", ("data",), revel.reconciliation,
                   min_interval_minutes=60, needs_pg=True),
+        CheckSpec("revel.completeness", ("data",), revel.completeness, needs_pg=True),
         CheckSpec("hme.days", ("data",), hme.days, needs_pg=True),
         CheckSpec("r365.weekly", ("data",), r365.weekly, needs_pg=True),
         CheckSpec("r365.financial", ("data",), r365.financial, min_interval_minutes=360,

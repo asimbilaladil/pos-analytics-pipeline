@@ -31,7 +31,7 @@ CHECK_NETWORK = "network_reconciliation"
 
 _SYNC_SQL = """
 SELECT e.id AS establishment_id, e.name AS store_name, s.resource,
-       s.last_success_at, s.window_end, s.status
+       s.last_success_at, s.window_end, s.status, s.updated_at AS last_attempt_at
 FROM establishments e
 LEFT JOIN sync_state s ON s.establishment_id = e.id
                       AND s.resource IN ('orders_v2', 'payments_v2')
@@ -150,8 +150,188 @@ def freshness(ctx) -> list[CheckResult]:
                                           # Authoritative store list for the dashboard's coverage
                                           # (active establishments), read by this check anyway.
                                           "covered_stores": [{"id": est, "name": s["name"]}
-                                                             for est, s in sorted(by_store.items())]})
+                                                             for est, s in sorted(by_store.items())],
+                                          # Per-store TECHNICAL sync evidence (PR #52 axes 1 and 3):
+                                          # what the last sync attempt did and how recent the
+                                          # synced window is -- never derived from reconciliation.
+                                          "stores_sync": {str(est): _sync_evidence(s["res"])
+                                                          for est, s in sorted(by_store.items())}})
     return out
+
+
+def _iso(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+def _sync_evidence(res: dict) -> dict:
+    return {r: {"status": (x or {}).get("status"),
+                "last_success_at": _iso((x or {}).get("last_success_at")),
+                "window_end": _iso((x or {}).get("window_end")),
+                "last_attempt_at": _iso((x or {}).get("last_attempt_at"))}
+            for r, x in ((k, res.get(k)) for k in ("orders_v2", "payments_v2"))}
+
+
+# ── completeness sweep evidence (PR #51 table, PR #52 axis 2) ───────────────
+CHECK_COMPLETENESS = "sync_completeness"
+SRC_COMPLETENESS_STATUS = "revel_completeness"     # source_status row (dashboard detail only)
+
+_COMPLETENESS_SQL = """
+SELECT sweep_id, run_id, establishment_id, window_start, window_end, status, started_at,
+       finished_at, updated_at, attempts, source_orders, local_orders, source_payments,
+       local_payments, orders_missing, orders_stale, payments_missing, payments_stale,
+       orders_repaired, payments_repaired, pending_dependents, unresolved_payments,
+       local_only_rows, has_verification_evidence, error
+FROM v_monitor_revel_completeness
+WHERE started_at >= %(since)s
+ORDER BY establishment_id, started_at DESC, sweep_id DESC
+"""
+
+# Display status per persisted sweep status. (display, result state, severity, category)
+#   VERIFIED never comes from anything but a VERIFIED row; every other state is
+#   either an incident or NOT VERIFIED (PENDING = no verdict, never OK).
+_SWEEP_MAP = {
+    "PARTIAL": ("PARTIAL", FAIL, WARNING, "completeness_partial"),
+    "REPAIRING": ("PARTIAL", FAIL, WARNING, "completeness_partial"),
+    "SOURCE_INCOMPLETE": ("SOURCE_INCOMPLETE", FAIL, WARNING, "completeness_source_incomplete"),
+    "NEEDS_REVIEW": ("NEEDS_REVIEW", FAIL, HIGH, "completeness_needs_review"),
+    "BLOCKED_MASS_DIFFERENCE": ("NEEDS_REVIEW", FAIL, HIGH, "completeness_blocked"),
+    "RETRY_EXHAUSTED": ("RETRY_EXHAUSTED", FAIL, HIGH, "completeness_retry_exhausted"),
+}
+_NOT_VERIFIED_REASON = {
+    "RUNNING": "sweep in progress", "SKIPPED_PRIMARY_FAILED": "skipped: the regular sync failed",
+    "SKIPPED_LOCKED": "skipped: another sweep held the lock",
+    "ABANDONED": "the sweep process ended before writing",
+}
+# Worst first, for combining the latest sweep with older unresolved ones.
+COMPLETENESS_RANK = {"RETRY_EXHAUSTED": 7, "NEEDS_REVIEW": 6, "PARTIAL": 5, "SOURCE_INCOMPLETE": 4,
+                     "NOT_VERIFIED": 3, "REPAIRED_VERIFIED": 1, "VERIFIED": 0}
+IN_PROGRESS_GRACE = timedelta(hours=2)    # a REPAIRING/RUNNING row this young = the run is live
+
+
+def _classify_sweep(row: dict, now, latest: bool) -> tuple[str, str | None]:
+    """(display status, reason) for one persisted sweep row."""
+    st = row["status"]
+    young = row["updated_at"] is not None and now - row["updated_at"] < IN_PROGRESS_GRACE
+    if st in ("RUNNING", "REPAIRING") and latest and young:
+        return "NOT_VERIFIED", "sweep in progress"
+    if st == "VERIFIED":
+        if (row["orders_repaired"] or 0) + (row["payments_repaired"] or 0) == 0:
+            return "VERIFIED", None
+        if row["has_verification_evidence"]:
+            return "REPAIRED_VERIFIED", None
+        return "NOT_VERIFIED", "repairs recorded without verification evidence"
+    if st in _SWEEP_MAP:
+        return _SWEEP_MAP[st][0], (row["error"] or st.lower().replace("_", " "))
+    return "NOT_VERIFIED", _NOT_VERIFIED_REASON.get(st, f"sweep status {st}")
+
+
+def completeness(ctx) -> list[CheckResult]:
+    """Latest Revel completeness-sweep verdict per active store, from the narrow
+    read-only view (statuses and counts only). The sweep's own state machine
+    decides VERIFIED; the monitor never infers completeness from a successful
+    regular sync, and absence / staleness of evidence is NOT VERIFIED."""
+    import psycopg2
+    cfg = ctx.cfg["revel"]
+    accepted = {int(k): v for k, v in cfg["accepted_stores"].items()}
+    max_age = timedelta(hours=cfg["completeness_max_age_hours"])
+    stores = rows(ctx.pg(), "SELECT id, name FROM establishments WHERE active ORDER BY id")
+    try:
+        sweeps = rows(ctx.pg(), _COMPLETENESS_SQL,
+                      {"since": ctx.now - timedelta(days=cfg["completeness_lookback_days"])})
+        available, why_unavailable = True, None
+    except (psycopg2.errors.UndefinedTable, psycopg2.errors.InsufficientPrivilege) as e:
+        # Migration 67 / the monitor grant not applied: say so, never claim VERIFIED.
+        ctx.pg().rollback()
+        sweeps, available = [], False
+        why_unavailable = f"completeness evidence unavailable ({type(e).__name__})"
+    by_store: dict[int, list] = {}
+    for r in sweeps:
+        by_store.setdefault(r["establishment_id"], []).append(r)
+    out, detail, newest = [], {}, None
+    for s in stores:
+        est = s["id"]
+        hist = by_store.get(est, [])
+        d = _store_completeness(hist, ctx.now, max_age, available, why_unavailable)
+        detail[str(est)] = d
+        if d.get("finished_at"):
+            newest = max(newest or d["finished_at"], d["finished_at"])
+        base = dict(source=SRC_REVEL, check=CHECK_COMPLETENESS, store_id=est, store_name=s["name"],
+                    expected="latest completeness sweep VERIFIED",
+                    evidence={k: v for k, v in d.items() if k != "older_unresolved"})
+        if est in accepted:
+            out.append(CheckResult(state=ACCEPTED, title=f"Excluded: {accepted[est]}", **base))
+        elif d["status"] in ("VERIFIED", "REPAIRED_VERIFIED"):
+            out.append(CheckResult(state=OK, title="Completeness verified"
+                                   + (" after repairs" if d["status"] == "REPAIRED_VERIFIED" else ""),
+                                   **base))
+        elif d["status"] == "NOT_VERIFIED":
+            out.append(CheckResult(state=PENDING, title=f"Completeness not verified: {d['reason']}",
+                                   **base))
+        else:
+            _, _, sev, cat = next(v for v in _SWEEP_MAP.values() if v[0] == d["status"])
+            if d["status"] == "NEEDS_REVIEW" and d.get("raw_status") == "BLOCKED_MASS_DIFFERENCE":
+                cat = "completeness_blocked"
+            out.append(CheckResult(
+                state=FAIL, severity=sev, category=cat, title=_COMPLETENESS_TITLES[d["status"]],
+                actual=d["reason"], actions=_actions(cat), **base))
+    ctx.source_status(SRC_COMPLETENESS_STATUS, newest,
+                      {"available": available, "reason": why_unavailable,
+                       "max_age_hours": cfg["completeness_max_age_hours"],
+                       "as_of": ctx.now.isoformat(), "stores": detail})
+    return out
+
+
+def _store_completeness(hist: list, now, max_age, available: bool, why_unavailable) -> dict:
+    if not available:
+        return {"status": "NOT_VERIFIED", "reason": why_unavailable}
+    if not hist:
+        return {"status": "NOT_VERIFIED", "reason": "no completeness sweep recorded"}
+    latest = hist[0]
+    status, reason = _classify_sweep(latest, now, latest=True)
+    started = latest["started_at"]
+    if status in ("VERIFIED", "REPAIRED_VERIFIED") and now - started > max_age:
+        # Old evidence never stands in for today's verification. (A failure state
+        # stays visible however old it is: it is still unresolved.)
+        hours = int((now - started).total_seconds() // 3600)
+        status, reason = "NOT_VERIFIED", f"last sweep {hours} h ago ({latest['status']}): stale"
+    # Older sweeps of this store that are still unresolved stay visible: a newer
+    # VERIFIED run does not verify an earlier partial repair.
+    older = []
+    for r in hist[1:]:
+        st, why = _classify_sweep(r, now, latest=False)
+        if st in ("PARTIAL", "RETRY_EXHAUSTED"):
+            older.append({"sweep_id": r["sweep_id"], "run_id": r["run_id"], "status": st,
+                          "started_at": _iso(r["started_at"]), "reason": why})
+            if COMPLETENESS_RANK[st] > COMPLETENESS_RANK[status]:
+                status, reason = st, f"earlier sweep {r['run_id']}: {why}"
+    verified = [r for r in hist if r["status"] == "VERIFIED"]
+    return {
+        "status": status, "reason": reason, "raw_status": latest["status"],
+        "sweep_id": latest["sweep_id"], "run_id": latest["run_id"],
+        "window_start": _iso(latest["window_start"]), "window_end": _iso(latest["window_end"]),
+        "started_at": _iso(latest["started_at"]), "finished_at": _iso(latest["finished_at"]),
+        "last_verified_at": _iso(verified[0]["finished_at"]) if verified else None,
+        "orders_repaired": latest["orders_repaired"] or 0,
+        "payments_repaired": latest["payments_repaired"] or 0,
+        "missing": (latest["orders_missing"] or 0) + (latest["payments_missing"] or 0),
+        "stale_records": (latest["orders_stale"] or 0) + (latest["payments_stale"] or 0),
+        "pending_repairs": sum((r["pending_dependents"] or 0) for r in hist
+                               if r["status"] in ("PARTIAL", "REPAIRING")),
+        "unresolved_payments": latest["unresolved_payments"] or 0,
+        "local_only_rows": latest["local_only_rows"] or 0,
+        "attempts": latest["attempts"] or 0,
+        "source_orders": latest["source_orders"], "local_orders": latest["local_orders"],
+        "source_payments": latest["source_payments"], "local_payments": latest["local_payments"],
+        "older_unresolved": older[:10],
+    }
+
+
+_COMPLETENESS_TITLES = {
+    "PARTIAL": "Revel completeness: repairs awaiting verification",
+    "SOURCE_INCOMPLETE": "Revel completeness: source could not be proven complete",
+    "NEEDS_REVIEW": "Revel completeness: needs review",
+    "RETRY_EXHAUSTED": "Revel completeness: repair retries exhausted",
+}
 
 
 def reconciliation(ctx) -> list[CheckResult]:
@@ -346,4 +526,25 @@ def _actions(cat: str) -> list[str]:
                        "revel-daily-sync.", common],
         "integrity": ["Duplicate order ids inflate totals: inspect orders_v2 for the "
                       "store-day before anyone uses its figures.", common],
+        "completeness_partial": [
+            "The completeness sweep repaired records but has not yet verified them "
+            "(dependent items/history or the Revel re-check are outstanding).",
+            "The next scheduled sync retries automatically (at most 3 attempts). Inspect "
+            "revel_completeness_sweeps (status, error, details->'events') for the store.",
+            "Do not re-run anything from the monitor."],
+        "completeness_source_incomplete": [
+            "Revel's response could not be proven complete (pagination, duplicates or a "
+            "failed request), so the sweep wrote nothing. The regular sync is unaffected.",
+            "Expected occasionally while a store trades; repeated failures: check the run log."],
+        "completeness_needs_review": [
+            "The sweep found records it must not change automatically (local rows absent from "
+            "Revel, a payment whose order cannot be resolved, a payment moved to another order, "
+            "or a residual difference after repair).",
+            "Compare the listed ids with Revel by hand (revel_completeness_sweeps.details)."],
+        "completeness_blocked": [
+            "More differences than REVEL_COMPLETENESS_MAX_REPAIRS: nothing was written.",
+            "Treat as a pipeline problem; consider disabling the sweep pilot until explained."],
+        "completeness_retry_exhausted": [
+            "Repairs stayed unverified after the maximum number of retries.",
+            "An operator must inspect revel_completeness_sweeps.details->'events' for the store."],
     }.get(cat, [common])
