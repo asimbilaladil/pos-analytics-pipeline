@@ -222,7 +222,8 @@ def login_and_save(context, page):
 def fetch_all_pages(context, endpoint: str, params: dict, label="records",
                      *, resource: str = None, run_id: str = None,
                      establishment_id: int = None, date_window: tuple = None,
-                     archive_date: date = None, window_key: str = None) -> list:
+                     archive_date: date = None, window_key: str = None,
+                     meta_out: dict = None) -> list:
     """
     Paginate through all results from a Revel endpoint.
     Params are passed as a dict so Playwright correctly URL-encodes
@@ -248,7 +249,16 @@ def fetch_all_pages(context, endpoint: str, params: dict, label="records",
     period) and would collide at page 1. Every other existing caller fetches
     exactly one window per (resource, establishment, run_id) and leaves this
     unset — no behavior change for them.
+
+    meta_out (completeness sweep): when a dict is passed, it is filled with
+    what pagination observed -- every page's meta.total_count, the page count,
+    and whether the loop stopped on an empty page before reaching total_count
+    -- so a caller that must not act on a partial list can prove completeness.
+    Purely an observer: return value, requests and stop conditions are
+    unchanged, and every existing caller leaves it unset.
     """
+    if meta_out is not None:
+        meta_out.update(total_counts=[], pages=0, stopped_on_empty_page=False)
     all_records = []
     offset = 0
     # One re-authentication per fetch, tracked across pages so an expired
@@ -328,8 +338,13 @@ def fetch_all_pages(context, endpoint: str, params: dict, label="records",
 
         records = data.get("objects", [])
         total = data.get("meta", {}).get("total_count", 0)
+        if meta_out is not None:
+            meta_out["total_counts"].append(total)
+            meta_out["pages"] += 1
 
         if not records:
+            if meta_out is not None and len(all_records) < total:
+                meta_out["stopped_on_empty_page"] = True
             break
 
         all_records.extend(records)
@@ -1514,6 +1529,7 @@ def main():
             # so this line has no effect until Task 16 cutover deliberately
             # sets it.
             write_target = os.getenv("REVEL_WRITE_TARGET", "production")
+            completeness_by_store = {}
             for est in establishments:
                 try:
                     report = sync_updated.run_establishment_updated(context, conn, est, run_id, modifier_cache, target=write_target)
@@ -1525,6 +1541,9 @@ def main():
                     for st in (report or {}).values():
                         if isinstance(st, dict):
                             rows_fetched_total[0] += int(st.get("rows_fetched") or 0)
+                    comp = (report or {}).get("completeness") or {}
+                    if comp.get("enabled") or comp.get("status"):
+                        completeness_by_store[est] = comp.get("summary") or {"status": comp.get("status")}
                 except RevelAuthError as exc:
                     # Authentication is a run-wide condition, not a per-store
                     # one: continuing would march through every remaining store
@@ -1537,6 +1556,18 @@ def main():
                 except Exception as exc:
                     log.error("Unhandled error for establishment %d (updated mode): %s", est, exc)
                     run_failures.append(f"est {est}: {type(exc).__name__}: {exc}")
+            # Completeness sweep (revel_completeness.py, off by default) is reported
+            # on its own line, separate from the primary sync verdict: a store can
+            # sync successfully while its completeness check is PARTIAL or failed.
+            # This never feeds run_failures -- the primary success contract and
+            # exit code are unchanged.
+            if completeness_by_store:
+                not_ok = {e: s for e, s in completeness_by_store.items() if s.get("status") != "VERIFIED"
+                          or s.get("retries", {}).keys() - {"VERIFIED"}}
+                (log.warning if not_ok else log.info)(
+                    "COMPLETENESS SWEEP: %d store(s) checked, %d not verified: %s | all: %s",
+                    len(completeness_by_store), len(not_ok), not_ok,
+                    {e: s.get("status") for e, s in completeness_by_store.items()})
         else:
             # Run each establishment
             for est in establishments:
