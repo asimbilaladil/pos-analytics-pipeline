@@ -125,6 +125,11 @@ def main():
 
             go, po = split(d_o + d_l, wmo)
             gp, pp = split(d_p, wmp)
+            # Business dates the sweep would assign to the genuine (pre-watermark) repairs.
+            g_ids_o, g_ids_p = {x["id"] for x in go}, {x["id"] for x in gp}
+            fdates, rdates = C.classify_dates([o for o, _ in d_o + d_l if o["id"] in g_ids_o],
+                                              [x for x, _ in d_p if x["id"] in g_ids_p],
+                                              {**lo, **ll, **{o["id"]: o for o in so}, **linked})
             unresolved = sorted(x["id"] for x, _ in d_p
                                 if P.extract_id(x.get("order")) not in src_ids | set(linked))
             r.update(status="OK", source_orders=len(so), local_orders=len(lo), source_payments=len(sp),
@@ -132,6 +137,8 @@ def main():
                      total_count={"orders": om["total_count"], "payments": pm["total_count"]},
                      linked_orders_fetched=len(linked),
                      would_repair={"orders": go, "payments": gp},
+                     would_queue_feature_dates=sorted(map(str, fdates)),
+                     reconciliation_dates=sorted(map(str, rdates)),
                      post_watermark={"orders": len(po), "payments": len(pp)},
                      unresolved_payments=unresolved,
                      local_only={"orders": sorted(set(lo) - src_ids)[:50],

@@ -43,7 +43,8 @@ import sync_updated as S  # noqa: E402
 
 P.time.sleep = lambda s: None          # retries without the 5 s waits
 results = []
-BASE = "cc5813bc1a1db695338cffb2c4ad36358c9cc9cb"
+BASE = "cc5813bc1a1db695338cffb2c4ad36358c9cc9cb"      # deployed release: primary-sync code pinned byte-identical
+TARGET = "33a6c77c3ac8de98cedf6cc3ada9b47545118df6"    # sidebar-redesign after PR #52: the PR's file scope
 
 
 def check(name, ok, detail=""):
@@ -220,6 +221,18 @@ check("an id we did not ask for -> SourceIncomplete",
 big = Ctx([(200, {"meta": {"total_count": 0}, "objects": []})] * 2)
 C.fetch_orders_by_id(big, 7, list(range(1, 301)), "run-t4")
 check("batched: 300 ids -> 2 requests of <= 200", [len(r["id__in"].split(",")) for r in big.requests] == [200, 100])
+pay_ctx = Ctx([(200, {"meta": {"total_count": 2}, "objects": [
+    {"id": 11433668, "order": "/resources/Order/19498515/"}, {"id": 11433669, "order": "/resources/Order/19498515/"}]})])
+got = C.fetch_payments_by_order(pay_ctx, 7, [19498515], "run-t5", date(2026, 11, 29), "completeness_verify_1_a1_payments")
+check("payments re-fetch: establishment + order__in (Payment refuses id filtering), one page",
+      sorted(got) == [11433668, 11433669] and pay_ctx.requests[0]["order__in"] == "19498515"
+      and pay_ctx.requests[0]["establishment"] == 7)
+check("payments re-fetch: a payment of an order we did not ask for -> SourceIncomplete",
+      raises(lambda: C.fetch_payments_by_order(Ctx([(200, {"meta": {"total_count": 1}, "objects": [
+          {"id": 1, "order": "/resources/Order/42/"}]})]), 7, [19498515], "run-t6")))
+check("payments re-fetch: total_count above the rows returned (another page exists) -> SourceIncomplete",
+      raises(lambda: C.fetch_payments_by_order(Ctx([(200, {"meta": {"total_count": 1500}, "objects": [
+          {"id": i, "order": "/resources/Order/5/"} for i in range(1000)]})]), 7, [5], "run-t7")))
 
 print("5. business dates")
 o = lambda i, c: {"id": i, "created_date": c}
@@ -259,7 +272,21 @@ src = open("sync_updated.py").read()
 seg = src[src.index("def run_establishment_updated"):src.index("# ─── Self-heal: paid orders with no items")]
 check("called after items self-heal inside a try/except that rolls back and continues",
       seg.index("repair_missing_items(") < seg.index("completeness_sweep(")
-      and 'report["completeness"] = {"error": str(exc)}' in seg)
+      and 'report["completeness"] = {"status": "ERROR"' in seg)
+psrc = open("pipeline.py").read()
+loop = psrc[psrc.index("completeness_by_store = {}"):psrc.index("# Run each establishment")]
+check("pipeline logs a separate COMPLETENESS SWEEP line per run (WARNING when any store is not VERIFIED)",
+      "COMPLETENESS SWEEP:" in loop and "log.warning if not_ok else log.info" in loop)
+check("the completeness result never feeds run_failures (primary success contract and exit code unchanged)",
+      "run_failures" not in "\n".join(l for l in loop[loop.index("# Completeness sweep (revel_completeness.py"):]
+                                       .splitlines() if not l.strip().startswith("#")))
+comp_report = {"status": "PARTIAL", "enabled": True, "summary": {"status": "PARTIAL"}}
+check("a completeness dict carries no rows_failed/rows_fetched, so it cannot fail or inflate the primary run",
+      "rows_failed" not in comp_report and "rows_failed" not in C._summarize({"status": "PARTIAL"}))
+check("retries re-verify against a fresh Revel re-fetch, never on dependents alone",
+      "fetch_by_id(context, est_id" in csrc_ if (csrc_ := open("revel_completeness.py").read()) else False)
+check("retries run after this run's sweep (changed in-window records are re-repaired first)",
+      csrc_.index("stats[\"status\"] = _sweep(") < csrc_.index("stats[\"retries\"] = retry_pending("))
 check("primary-sync gate passed: skipped when this store's orders or payments failed",
       "primary_ok=primary_ok" in seg and 'for r in ("orders", "payments")' in seg)
 check("called after the orders watermark decision (the sweep never gates or moves it)",
@@ -298,10 +325,12 @@ check("pipeline.upsert_orders / upsert_payments / build_order_row byte-identical
 check("±0.5% reconciliation tolerance unchanged", "RECON_TOLERANCE_PCT = 0.5" in open("chat_sql.py").read()
       and base("chat_sql.py") == open("chat_sql.py").read())
 check("targets isolated: shadow_v2 -> *_v2 tables, production -> legacy tables, feature queue only for shadow_v2",
-      C._TABLES == {"shadow_v2": ("orders_v2", "payments_v2", "order_items_v2"),
-                    "production": ("orders", "payments", "order_items")}
+      C.tables("shadow_v2") == P.UPSERT_TARGETS["shadow_v2"] and C.tables("production") == P.UPSERT_TARGETS["production"]
+      and all(v.endswith("_v2") for v in C.tables("shadow_v2").values())
+      and not any(v.endswith("_v2") for v in C.tables("production").values())
+      and raises(lambda: C.tables("bogus"), ValueError)
       and 'if target == "shadow_v2" and feature_dates:' in csrc)
-changed = set(subprocess.run(["git", "diff", "--name-only", BASE], capture_output=True, text=True).stdout.split())
+changed = set(subprocess.run(["git", "diff", "--name-only", TARGET], capture_output=True, text=True).stdout.split())
 changed |= set(subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], capture_output=True,
                               text=True).stdout.split())
 allowed = {"revel_completeness.py", "sync_updated.py", "pipeline.py", "migrations/66_revel_completeness_sweep.sql",

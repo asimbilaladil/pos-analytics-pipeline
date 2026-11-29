@@ -924,7 +924,8 @@ def run_establishment_updated(context, conn, est_id: int, run_id: str, modifier_
     except Exception as exc:
         conn.rollback()
         log.error("  [completeness] est=%s FAILED: %s", est_id, exc)
-        report["completeness"] = {"error": str(exc)}
+        report["completeness"] = {"status": "ERROR", "error": str(exc),
+                                  "summary": {"status": "ERROR", "error": str(exc)[:300]}}
 
     return report
 
