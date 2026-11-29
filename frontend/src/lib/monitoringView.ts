@@ -2,7 +2,8 @@
 // mutation of incident records. Grouping is display-only -- every underlying
 // incident (id, status, audit trail) is kept and reachable from its group.
 import type {
-  MonitorIncident, MonitorOverview, MonitorStoreCell, OpState, Severity, StoreSource,
+  CompletenessStatus, FinancialStatus, MonitorIncident, MonitorOverview, MonitorStoreCell, OpState,
+  RevelStoreAxes, Severity, StoreSource, TechState,
 } from '../types/monitoring'
 
 // ── vocabulary ─────────────────────────────────────────────────────────────
@@ -410,4 +411,55 @@ export function cellView(ov: MonitorOverview, storeId: number, src: StoreSource)
     case 'FAIL': return { ...base, state: c.severity === 'WARNING' ? 'DEGRADED' : 'FAILED' }
     default: return { ...base, state: 'UNKNOWN' }
   }
+}
+
+// ── Revel status axes (PR #52) ────────────────────────────────────────────
+// Technical sync health, completeness, financial reconciliation and business
+// exceptions are separate dimensions. The technical badge comes ONLY from sync
+// evidence; open financial/business incidents are counted next to it, never
+// folded into it. Nothing here changes an incident.
+
+export const TECH_LABEL: Record<TechState, string> = {
+  HEALTHY: 'SYNC HEALTHY', DEGRADED: 'SYNC DEGRADED', FAILED: 'SYNC FAILED', UNKNOWN: 'SYNC UNKNOWN',
+}
+export const COMPLETENESS_LABEL: Record<CompletenessStatus, string> = {
+  VERIFIED: 'VERIFIED', REPAIRED_VERIFIED: 'REPAIRED — VERIFIED', PARTIAL: 'PARTIAL',
+  NEEDS_REVIEW: 'NEEDS REVIEW', RETRY_EXHAUSTED: 'RETRY EXHAUSTED',
+  SOURCE_INCOMPLETE: 'SOURCE INCOMPLETE', NOT_VERIFIED: 'NOT VERIFIED',
+}
+export const FINANCIAL_LABEL: Record<FinancialStatus, string> = {
+  RECONCILED: 'RECONCILED', PAYMENT_TIMING_REVIEW: 'PAYMENT TIMING REVIEW', OPEN_TICKET: 'OPEN TICKET',
+  MISMATCH: 'MISMATCH', NO_DATA: 'NO DATA', PENDING: 'PENDING', UNKNOWN: 'UNKNOWN',
+}
+/** Colour tone of each status. Only VERIFIED / REPAIRED_VERIFIED / RECONCILED /
+ *  HEALTHY are ever green: PARTIAL, NEEDS REVIEW and NOT VERIFIED never are. */
+export type Tone = 'good' | 'warn' | 'bad' | 'neutral'
+export const TECH_TONE: Record<TechState, Tone> = { HEALTHY: 'good', DEGRADED: 'warn', FAILED: 'bad', UNKNOWN: 'neutral' }
+export const COMPLETENESS_TONE: Record<CompletenessStatus, Tone> = {
+  VERIFIED: 'good', REPAIRED_VERIFIED: 'good', PARTIAL: 'warn', SOURCE_INCOMPLETE: 'warn',
+  NEEDS_REVIEW: 'bad', RETRY_EXHAUSTED: 'bad', NOT_VERIFIED: 'neutral',
+}
+export const FINANCIAL_TONE: Record<FinancialStatus, Tone> = {
+  RECONCILED: 'good', PAYMENT_TIMING_REVIEW: 'warn', OPEN_TICKET: 'warn', PENDING: 'neutral',
+  UNKNOWN: 'neutral', NO_DATA: 'bad', MISMATCH: 'bad',
+}
+
+export function revelAxes(ov: MonitorOverview, storeId: number): RevelStoreAxes | null {
+  return ov.revel_axes?.stores?.[String(storeId)] ?? null
+}
+
+/** Open incidents counted next to the Revel badge (financial + business), worst first. */
+export function revelExceptionIncidents(ov: MonitorOverview, storeId: number): MonitorIncident[] {
+  const ax = revelAxes(ov, storeId)
+  if (!ax) return []
+  const ids = new Set(ax.exceptions.incident_ids)
+  return ov.open_incidents.filter((i) => ids.has(i.id))
+    .sort((a, b) => SEV_RANK[b.severity] - SEV_RANK[a.severity] || (b.business_date || '').localeCompare(a.business_date || ''))
+}
+
+/** Worst technical (sync) state across Revel stores, for "freshness"-style chips.
+ *  null when the server sends no axes (then the legacy source state is shown). */
+export function revelTechRollup(ov: MonitorOverview): OpState | null {
+  const st = Object.values(ov.revel_axes?.stores ?? {}).map((a) => a.technical as OpState)
+  return st.length ? worstState(st) : null
 }

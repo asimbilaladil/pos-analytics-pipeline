@@ -70,6 +70,12 @@ DEFAULTS: dict = {
         "recheck_open_max_days": 35,
         # sync_state.last_success_at older than this = a missed nightly sync.
         "sync_max_age_hours": 26,
+        # Completeness sweep evidence (revel_completeness_sweeps via
+        # v_monitor_revel_completeness): a store's latest sweep older than this is
+        # NOT VERIFIED (stale), never VERIFIED. Older unresolved sweeps (PARTIAL /
+        # REPAIRING / RETRY_EXHAUSTED) inside the lookback stay visible.
+        "completeness_max_age_hours": 26,
+        "completeness_lookback_days": 8,
         # A store-day failing on payment timing (payments dated another day) is
         # not corruption; it is reported, but not pushed as an alert.
         "payment_timing_severity": "WARNING",

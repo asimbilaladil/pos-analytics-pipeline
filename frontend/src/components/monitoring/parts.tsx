@@ -1,12 +1,13 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { ChevronDown, ChevronRight, Clock, MapPin, RotateCcw } from 'lucide-react'
 import type {
   MonitorFreshness, MonitorIncident, MonitorIncidentDetail, MonitorOverview,
 } from '../../types/monitoring'
 import {
-  affectedLocations, categoryLabel, cellView, healthSummary, incidentStatusLabel, latestMonitorSuccess,
-  likelyCause, longDate, plainSummary, SECTION_LABEL, shortDate, STORE_SOURCES,
-  type CellState, type IncidentGroup, type Section, type VisibleGroup,
+  affectedLocations, categoryLabel, cellView, COMPLETENESS_LABEL, COMPLETENESS_TONE, FINANCIAL_LABEL,
+  FINANCIAL_TONE, healthSummary, incidentStatusLabel, latestMonitorSuccess, likelyCause, longDate,
+  plainSummary, revelAxes, revelExceptionIncidents, revelTechRollup, SECTION_LABEL, shortDate, STORE_SOURCES, TECH_LABEL,
+  TECH_TONE, type CellState, type IncidentGroup, type Section, type Tone, type VisibleGroup,
 } from '../../lib/monitoringView'
 
 // ── badges & formatting ────────────────────────────────────────────────────
@@ -74,7 +75,9 @@ export function SummaryStrip({ ov, groups }: { ov: MonitorOverview; groups: Inci
   const last = latestMonitorSuccess(ov)
   const bySev = (['CRITICAL', 'HIGH', 'WARNING'] as const).filter((s) => ov.open_counts[s])
   const fr = (src: string) => ov.freshness?.find((f) => f.source === src)
-  const srcState = (src: string) => ov.sources.find((s) => s.source === src)?.state ?? 'UNKNOWN'
+  // Revel's freshness chip shows technical sync health (PR #52), not the reconciliation roll-up.
+  const srcState = (src: string) => (src === 'revel' && revelTechRollup(ov))
+    || ov.sources.find((s) => s.source === src)?.state || 'UNKNOWN'
   return (
     <section aria-label="Summary" data-testid="summary"
       className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line shadow-card lg:grid-cols-[1.25fr_1fr_1fr_1fr_1.6fr]">
@@ -163,10 +166,11 @@ export function SourceFreshness({ ov }: { ov: MonitorOverview }) {
       <ul className="divide-y divide-line border-t border-line sm:hidden" data-testid="freshness-cards">
         {rows.map((f) => {
           const st = ov.sources.find((s) => s.source === f.source)
+          const badge = (f.source === 'revel' && revelTechRollup(ov)) || st?.state
           return (
             <li key={f.source} className="px-4 py-2.5 text-[12.5px]">
               <div className="flex items-center justify-between gap-2"><span className="font-medium text-ink-900">{f.label}</span>
-                {st && <Badge v={st.state} />}</div>
+                {badge && <Badge v={badge} />}</div>
               <dl className="mt-1 grid grid-cols-[110px_minmax(0,1fr)] gap-x-2 gap-y-0.5 text-ink-700">
                 <dt className="text-ink-500">Last sync</dt><dd>{ago(f.last_sync_at)}</dd>
                 <dt className="text-ink-500">Expected by now</dt><dd><ExpectedCell f={f} /></dd>
@@ -196,10 +200,11 @@ export function SourceFreshness({ ov }: { ov: MonitorOverview }) {
           <tbody>
             {rows.map((f) => {
               const st = ov.sources.find((s) => s.source === f.source)
+              const badge = (f.source === 'revel' && revelTechRollup(ov)) || st?.state
               return (
                 <tr key={f.source} className="border-b border-line last:border-0 align-top" data-source={f.source}>
                   <th scope="row" className="px-4 py-2 font-medium text-ink-900">
-                    <div className="flex items-center gap-2">{f.label}{st && <Badge v={st.state} />}</div></th>
+                    <div className="flex items-center gap-2">{f.label}{badge && <Badge v={badge} />}</div></th>
                   <td className="px-3 py-2 text-ink-700">{ago(f.last_sync_at)}<div className="text-[11px] text-ink-400">{when(f.last_sync_at)}</div></td>
                   <td className="px-3 py-2 text-ink-700" data-testid={`expected-${f.source}`} title={f.expected_rule ?? undefined}>
                     <ExpectedCell f={f} /></td>
@@ -232,9 +237,155 @@ const CELL_HELP: Record<CellState, string> = {
   STALE: 'Monitor checks are stale', NOT_APPLICABLE: 'This source does not cover this store',
 }
 
-export function StoreMatrix({ ov, selected, onSelect }: {
-  ov: MonitorOverview; selected: number | null; onSelect: (id: number | null) => void
+// ── Revel axes (PR #52) ─────────────────────────────────────────────────────
+const TONE: Record<Tone, string> = {
+  good: 'bg-emerald-100 text-emerald-800',
+  warn: 'bg-amber-100 text-amber-900',
+  bad: 'bg-red-100 text-red-800',
+  neutral: 'bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200',
+}
+export function ToneBadge({ tone, label, title, testid }: { tone: Tone; label: string; title?: string; testid?: string }) {
+  return (
+    <span title={title} data-tone={tone} data-testid={testid}
+      className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 text-[10.5px] font-semibold leading-4 tracking-wide ${TONE[tone]}`}>
+      {label}
+    </span>
+  )
+}
+
+const asOfText = (iso: string | null) => (iso ? `as of ${when(iso)}` : 'no sweep recorded')
+
+/** Compact counts above the store table: technical sync, completeness and open
+ *  exceptions, each from its own dimension (all from recorded monitor evidence). */
+export function RevelOverview({ ov }: { ov: MonitorOverview }) {
+  const s = ov.revel_axes?.summary
+  if (!s) return null
+  const tile = 'flex min-w-0 flex-col gap-0.5 bg-white px-3.5 py-2.5'
+  const compTone: Tone = !s.stores ? 'neutral' : s.completeness_attention ? 'bad'
+    : s.completeness_verified === s.stores ? 'good' : 'neutral'
+  return (
+    <section aria-label="Revel status" data-testid="revel-overview"
+      className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border border-line bg-line shadow-card lg:grid-cols-4">
+      <div className={tile} data-testid="revel-sync-tile">
+        <p className="text-[11px] font-medium text-ink-500">Revel sync</p>
+        <p className="flex items-baseline gap-1.5"><b className="text-[18px] font-semibold leading-6 text-ink-900">{s.sync_healthy}/{s.stores}</b>
+          <span className="text-[12px] text-ink-500">healthy</span></p>
+        <p className="text-[11px] text-ink-400">{s.sync_failed ? `${s.sync_failed} failed · ` : ''}{s.sync_unknown ? `${s.sync_unknown} unknown · ` : ''}connectivity and freshness only</p>
+      </div>
+      <div className={tile} data-testid="revel-completeness-tile">
+        <p className="text-[11px] font-medium text-ink-500">Completeness</p>
+        <p className="flex items-baseline gap-1.5"><b className="text-[18px] font-semibold leading-6 text-ink-900">{s.completeness_verified}/{s.stores}</b>
+          {s.completeness_attention
+            ? <ToneBadge tone="bad" label={`${s.completeness_attention} need${s.completeness_attention === 1 ? 's' : ''} attention`} testid="completeness-attention" />
+            : <ToneBadge tone={compTone} label="verified" />}</p>
+        <p className="truncate text-[11px] text-ink-400" title={s.completeness_as_of ?? undefined}>
+          {s.completeness_not_verified ? `${s.completeness_not_verified} not verified · ` : ''}
+          {s.completeness_available ? asOfText(s.completeness_as_of) : 'evidence unavailable'}</p>
+      </div>
+      <div className={tile} data-testid="revel-financial-tile">
+        <p className="text-[11px] font-medium text-ink-500">Financial exceptions</p>
+        <p className="flex items-baseline gap-1.5"><b className="text-[18px] font-semibold leading-6 text-ink-900">{s.financial_exceptions}</b>
+          <span className="text-[12px] text-ink-500">open</span></p>
+        <p className="text-[11px] text-ink-400">Revel reconciliation, ±0.5% rule unchanged</p>
+      </div>
+      <div className={tile} data-testid="revel-business-tile">
+        <p className="text-[11px] font-medium text-ink-500">Business exceptions</p>
+        <p className="flex items-baseline gap-1.5"><b className="text-[18px] font-semibold leading-6 text-ink-900">{s.business_exceptions}</b>
+          <span className="text-[12px] text-ink-500">to review</span></p>
+        <p className="text-[11px] text-ink-400">no-data days, open tickets{s.business_by_source?.hme ? ` · ${s.business_by_source.hme} HME` : ''}</p>
+      </div>
+    </section>
+  )
+}
+
+function RevelCell({ ov, storeId, open, onToggle, onSelect }: {
+  ov: MonitorOverview; storeId: number; open: boolean; onToggle: () => void; onSelect: () => void
 }) {
+  const ax = revelAxes(ov, storeId)!
+  const c = ax.completeness
+  const n = ax.exceptions.total
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <button type="button" onClick={onToggle} aria-expanded={open} data-testid={`revel-toggle-${storeId}`}
+        aria-label={`Revel details for store ${storeId}`}
+        className="flex flex-nowrap items-center gap-1 rounded text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-300">
+        <ToneBadge tone={TECH_TONE[ax.technical]} label={TECH_LABEL[ax.technical]} testid="revel-tech"
+          title={ax.technical_detail.reason ?? 'Connectivity and freshness from the last sync'} />
+        <ToneBadge tone={COMPLETENESS_TONE[c.status]} label={COMPLETENESS_LABEL[c.status]} testid="revel-completeness"
+          title={c.reason ?? 'Latest completeness sweep'} />
+        {open ? <ChevronDown size={12} className="text-ink-400" /> : <ChevronRight size={12} className="text-ink-400" />}
+      </button>
+      {n > 0 && (
+        <button type="button" onClick={onSelect} data-testid={`revel-issues-${storeId}`}
+          className={`rounded px-1.5 py-px text-[11px] font-semibold ring-1 ring-inset hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-300 ${ax.exceptions.worst_severity === 'WARNING' ? 'bg-amber-50 text-amber-800 ring-amber-200' : 'bg-red-50 text-red-700 ring-red-200'}`}>
+          {n} open issue{n === 1 ? '' : 's'}</button>
+      )}
+    </div>
+  )
+}
+
+function RevelDetail({ ov, storeId, onSelect, onOpenIncident }: {
+  ov: MonitorOverview; storeId: number; onSelect: () => void; onOpenIncident?: (id: string) => void
+}) {
+  const ax = revelAxes(ov, storeId)!
+  const c = ax.completeness
+  const t = ax.technical_detail
+  const incs = revelExceptionIncidents(ov, storeId)
+  const num = (v: number | undefined) => (v === undefined ? '—' : String(v))
+  const plural = (v: number | undefined, w: string) => (v === undefined ? `— ${w}s` : `${v} ${w}${v === 1 ? '' : 's'}`)
+  return (
+    <div className="grid gap-3 py-1 text-[12px] md:grid-cols-3" data-testid={`revel-detail-${storeId}`}>
+      <dl className="grid grid-cols-[120px_minmax(0,1fr)] content-start gap-x-2 gap-y-0.5">
+        <dt className="col-span-2 mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-ink-400">Sync (technical)</dt>
+        <dt className="text-ink-500">Status</dt><dd><ToneBadge tone={TECH_TONE[ax.technical]} label={TECH_LABEL[ax.technical]} /></dd>
+        <dt className="text-ink-500">Connectivity</dt><dd className="text-ink-800">{ax.connectivity}</dd>
+        <dt className="text-ink-500">Freshness</dt><dd className="text-ink-800">{ax.freshness}</dd>
+        <dt className="text-ink-500">Last successful</dt><dd className="text-ink-800">{when(t.last_success_at)}</dd>
+        <dt className="text-ink-500">Last attempted</dt><dd className="text-ink-800">{when(t.last_attempt_at)}</dd>
+        {t.reason && <><dt className="text-ink-500">Why</dt><dd className="text-amber-800">{t.reason}</dd></>}
+      </dl>
+      <dl className="grid grid-cols-[120px_minmax(0,1fr)] content-start gap-x-2 gap-y-0.5">
+        <dt className="col-span-2 mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-ink-400">Completeness sweep</dt>
+        <dt className="text-ink-500">Status</dt><dd><ToneBadge tone={COMPLETENESS_TONE[c.status]} label={COMPLETENESS_LABEL[c.status]} /></dd>
+        {c.reason && <><dt className="text-ink-500">Why</dt><dd className="break-words text-ink-800">{c.reason}</dd></>}
+        <dt className="text-ink-500">Window</dt><dd className="text-ink-800">{c.window_start ? `${when(c.window_start)} – ${when(c.window_end)}` : '—'}</dd>
+        <dt className="text-ink-500">Sweep run</dt><dd className="break-all font-mono text-[11px] text-ink-800">{c.run_id ?? '—'}</dd>
+        <dt className="text-ink-500">Last verified</dt><dd className="text-ink-800">{when(c.last_verified_at)}</dd>
+        <dt className="text-ink-500">Repaired</dt><dd className="text-ink-800" data-testid="revel-repaired">{plural(c.orders_repaired, 'order')} · {plural(c.payments_repaired, 'payment')}</dd>
+        <dt className="text-ink-500">Pending repairs</dt><dd className="text-ink-800">{num(c.pending_repairs)}</dd>
+        {!!c.older_unresolved?.length && <><dt className="text-ink-500">Earlier sweeps</dt>
+          <dd className="text-red-700">{c.older_unresolved.map((o) => `${o.status} (${o.run_id})`).join(', ')}</dd></>}
+      </dl>
+      <div className="min-w-0">
+        <p className="mb-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-ink-400">Financial & business</p>
+        <p className="mb-1 flex flex-wrap items-center gap-1.5 text-ink-500">Reconciliation
+          <ToneBadge tone={FINANCIAL_TONE[ax.financial]} label={FINANCIAL_LABEL[ax.financial]} testid="revel-financial" /></p>
+        {incs.length === 0 ? <p className="text-ink-500">No open financial or business incidents.</p> : (
+          <ul className="space-y-0.5" data-testid={`revel-incidents-${storeId}`}>
+            {incs.map((i) => (
+              <li key={i.id}>
+                <button type="button" onClick={() => onOpenIncident?.(i.id)} data-incident={i.id}
+                  className="flex w-full min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-300">
+                  <Badge v={i.severity} />
+                  <span className="shrink-0 tabular-nums text-ink-500">{shortDate(i.business_date)}</span>
+                  <span className="min-w-0 flex-1 truncate text-ink-800">{categoryLabel(i.category, i.title)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <button type="button" onClick={onSelect} className="mt-1 text-[11.5px] font-medium text-brand-700 hover:underline">
+          Show this store's incidents</button>
+      </div>
+    </div>
+  )
+}
+
+export function StoreMatrix({ ov, selected, onSelect, onOpenIncident }: {
+  ov: MonitorOverview; selected: number | null; onSelect: (id: number | null) => void
+  onOpenIncident?: (id: string) => void
+}) {
+  const [openRevel, setOpenRevel] = useState<number | null>(null)
   const stores = [...ov.stores].sort((a, b) => (a.store_name || '').localeCompare(b.store_name || ''))
   const covered = (src: 'revel' | 'hme' | 'r365') => ov.coverage?.[src]?.store_ids.length
   return (
@@ -245,7 +396,7 @@ export function StoreMatrix({ ov, selected, onSelect }: {
           {STORE_SOURCES.map((s) => `${SECTION_LABEL[s]} ${covered(s) ?? 'mapping not yet known'}${covered(s) !== undefined ? ' stores' : ''}`).join(' · ')} · click a store to filter incidents</span>
       </div>
       <div className="overflow-x-auto scroll-thin">
-        <table className="w-full min-w-[520px] text-left text-[12.5px]" data-testid="store-matrix">
+        <table className={`w-full ${ov.revel_axes ? 'min-w-[640px]' : 'min-w-[520px]'} text-left text-[12.5px]`} data-testid="store-matrix">
           <thead><tr className="border-y border-line bg-app/60 text-[10.5px] uppercase tracking-wide text-ink-400">
             <th scope="col" className="px-4 py-1.5 font-semibold">Store</th>
             {STORE_SOURCES.map((s) => <th key={s} scope="col" className="px-3 py-1.5 font-semibold">{SECTION_LABEL[s]}</th>)}
@@ -253,9 +404,12 @@ export function StoreMatrix({ ov, selected, onSelect }: {
           <tbody>
             {stores.map((s) => {
               const active = selected === s.store_id
+              const ax = revelAxes(ov, s.store_id)
+              const revelOpen = openRevel === s.store_id && !!ax
               return (
-                <tr key={s.store_id} data-store={s.store_id}
-                  className={`border-b border-line last:border-0 ${active ? 'bg-brand-50' : ''}`}>
+                <Fragment key={s.store_id}>
+                <tr data-store={s.store_id}
+                  className={`border-b border-line last:border-0 align-top ${active ? 'bg-brand-50' : ''}`}>
                   <th scope="row" className="px-4 py-1.5 font-medium">
                     <button type="button" onClick={() => onSelect(active ? null : s.store_id)} aria-pressed={active}
                       className="rounded text-left text-ink-900 underline-offset-2 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-300">
@@ -263,6 +417,16 @@ export function StoreMatrix({ ov, selected, onSelect }: {
                   </th>
                   {STORE_SOURCES.map((src) => {
                     const c = cellView(ov, s.store_id, src)
+                    if (src === 'revel' && ax) {
+                      // Separate dimensions: technical status, completeness, open exceptions.
+                      return (
+                        <td key={src} className="px-3 py-1.5" data-cell={`${s.store_id}:${src}`} data-state={c.state}
+                          data-tech={ax.technical} data-completeness={ax.completeness.status} data-financial={ax.financial}>
+                          <RevelCell ov={ov} storeId={s.store_id} open={revelOpen}
+                            onToggle={() => setOpenRevel(revelOpen ? null : s.store_id)} onSelect={() => onSelect(s.store_id)} />
+                        </td>
+                      )
+                    }
                     return (
                       <td key={src} className="px-3 py-1.5" data-cell={`${s.store_id}:${src}`} data-state={c.state}>
                         <div className="flex items-center gap-1.5" title={`${CELL_HELP[c.state]}${c.title ? ` — ${c.title}` : ''}`}>
@@ -274,12 +438,23 @@ export function StoreMatrix({ ov, selected, onSelect }: {
                     )
                   })}
                 </tr>
+                {revelOpen && (
+                  <tr className="border-b border-line bg-app/60" data-revel-detail={s.store_id}>
+                    <td colSpan={1 + STORE_SOURCES.length} className="px-4 py-2">
+                      <RevelDetail ov={ov} storeId={s.store_id} onSelect={() => onSelect(s.store_id)} onOpenIncident={onOpenIncident} />
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               )
             })}
           </tbody>
         </table>
       </div>
       <p className="px-4 py-2 text-[11px] text-ink-400">
+        {ov.revel_axes && <>Revel: the first badge is technical sync health (connectivity and freshness only); the
+          second is the latest completeness sweep; open financial and business issues are counted separately and stay
+          open until the data passes. Click a Revel cell for details. </>}
         N/A = the source's own store mapping excludes that store (for example, an HME-unmapped location). A mapped
         store with no current evidence, or any store while the mapping is not yet known, shows UNKNOWN or STALE.
         Unresolved incidents on any date take precedence over the newest checked date.</p>

@@ -46,4 +46,9 @@ TO laynes_monitor;
 GRANT SELECT (id, status, error_code, created_at, started_at, completed_at) ON chat_jobs
     TO laynes_monitor;
 GRANT SELECT (id, asked_at, error, steps) ON chat_query_log TO laynes_monitor;
+-- Revel completeness sweep (PR #52 axis 2): the narrow VIEW from
+-- migrations/67_monitor_revel_completeness_view.sql only -- statuses, counts and
+-- timestamps. No grant on revel_completeness_sweeps itself (no id arrays, no
+-- details JSON). Migration 67 applies this same grant in production.
+GRANT SELECT ON v_monitor_revel_completeness TO laynes_monitor;
 COMMIT;

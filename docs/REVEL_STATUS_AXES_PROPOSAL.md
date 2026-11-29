@@ -1,7 +1,10 @@
 # Proposal: separate Revel integration health from business exceptions
 
-Status: **PROPOSAL. Review before any code.** Nothing here changes a verdict, a
-severity, the ±0.5% tolerance, or what AI Chat and MCP are allowed to serve.
+Status: **IMPLEMENTED for the dashboard** in PR `feature/monitoring-status-separation`
+(`monitoring/axes.py`, `revel.completeness`, migration 67). Nothing here changes a verdict,
+a severity, the ±0.5% tolerance, or what AI Chat and MCP are allowed to serve. The
+`chat_sql` historical `stale_data` fix and the lookback extension remain separate,
+unimplemented proposals.
 
 ## Problem
 

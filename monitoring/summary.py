@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
+from .axes import revel_axes
 from .model import SEVERITY_RANK, SOURCE_LABELS
 from .store import ACTIVE, Store, row_dict
 
@@ -232,6 +233,10 @@ def overview(store: Store, now: datetime, cfg: dict | None = None) -> dict:
         # not covered by that source (N/A). null = the list is not known yet: the
         # dashboard then shows missing cells as UNKNOWN, never N/A.
         "coverage": coverage,
+        # PR #52: Revel per-store axes (technical sync, completeness, financial
+        # reconciliation, business exceptions), kept apart. ADDITIVE: every key
+        # above -- including each source's and cell's legacy `state` -- is unchanged.
+        "revel_axes": revel_axes(results, incidents, src_status, checks, now, cfg),
     }
 
 
