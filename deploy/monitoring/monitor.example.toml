@@ -69,6 +69,13 @@ backup_max_age_hours = 26       # FRESHNESS only -- not proof of recoverability
 # restore_test_status_glob = "/var/backups/laynes/status/restore-*.json"
 # Off-server copy: only once an offsite destination is approved.
 # offsite_status_glob = "/var/backups/laynes/status/offsite-*.json"
+# Mounts checked every health pass (docs/DATABASE_BACKUP.md, "Backup Volume mount health").
+# Keep this LAST in [infra]: keys after a [[...]] header belong to that entry.
+# [[infra.required_mounts]]
+# path = "/var/backups/laynes"
+# uuid = "25fa3e90-cf69-450f-a71f-133ab987f7bd"
+# root = "/laynes-backups"
+# label = "Backup volume"
 
 [summary]
 local_times = ["07:00"]
