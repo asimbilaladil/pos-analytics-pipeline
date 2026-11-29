@@ -13,7 +13,7 @@ only find a record whose `updated_date` falls inside it. It misses three observe
 | Case | Evidence | Why the window cannot see it |
 |---|---|---|
 | Record exposed late, `updated_date` unchanged | Ella payment 11433668 and order 19498515 (11-22). Absent or open in the 11-23, 11-24 and 11-25 runs; later present or closed with the same `updated_date` | Its `updated_date` stays at 11-22, which is long before the watermark |
-| `updated_date` moved **backwards** | Ella payments 11468686 and 11469645. On 11-29 15:00 UTC Revel returned `updated_date` 01:57/01:59 CT; by 16:52 UTC it returned 22:27 / 00:31 CT (amount unchanged) | The new value is before the watermark |
+| `updated_date` moved **backwards** | Ella payments 11468686 and 11469645. On 11-29 15:00 UTC Revel returned `updated_date`/`payment_date` 01:57/01:59 CT; from 16:52 UTC it returned 22:27 / 00:31 CT. Amount unchanged; still so at 17:28 UTC | The new value is before the watermark |
 | Field changed without `updated_date` moving | `customer` on anonymous orders is re-pointed daily | Not compared (not financial); documented only |
 
 The ±0.5% reconciliation tolerance hid the Ella gap, so no incident was raised.
@@ -21,10 +21,9 @@ The ±0.5% reconciliation tolerance hid the Ella gap, so no incident was raised.
 ## Flow (per store, after the regular sync)
 
 ```
+regular sync of this store failed (orders, payments, items or history) ──> SKIPPED_PRIMARY_FAILED
 lock (pg_try_advisory_lock(7341, est)) ── busy ──> SKIPPED_LOCKED
   │ mark RUNNING rows of other runs ABANDONED (they wrote nothing)
-  │ retry dependents of earlier REPAIRING / PARTIAL rows (bounded)
-  │ regular orders/payments sync failed this run ──> SKIPPED_PRIMARY_FAILED
   ▼
 RUNNING ── fetch Orders + Payments by created_date (order_by=id), prove complete
   │          not provable / fetch error / linked-order lookup error ──> SOURCE_INCOMPLETE (nothing written)
@@ -33,45 +32,71 @@ compare (fields reconciliation depends on) + resolve each differing payment's or
   │          > REVEL_COMPLETENESS_MAX_REPAIRS ──> BLOCKED_MASS_DIFFERENCE (nothing written)
   │          no differences ──> VERIFIED (or NEEDS_REVIEW, see below)
   ▼
-ONE transaction: upsert differing orders/payments + queue feature dates + state REPAIRING
+ONE transaction: upsert differing orders/payments + queue feature dates + REPAIRING + event
   ▼
-items/modifiers/history for repaired orders; prove every repaired order with money has items
-  │          failure ──> PARTIAL (pending ids durable; next run retries)
+items/modifiers/history for repaired orders ── failure ──> PARTIAL
   ▼
-re-read written rows, re-diff against source ──> VERIFIED, or NEEDS_REVIEW
+verify_repairs against this run's complete source ──> VERIFIED / PARTIAL / NEEDS_REVIEW
+  ▼
+retry earlier REPAIRING/PARTIAL rows of this store (bounded):
+  dependents ─> fresh read-only re-fetch of exactly the repaired records ─> verify_repairs
 ```
 
-**NEEDS_REVIEW**:
-- local rows absent from the source window (reported, never deleted);
-- payments whose order cannot be resolved (not written);
-- payments moved to another order upstream (the canonical upsert never rewrites `order_id`);
-- a residual difference after repair.
+## When a repair counts as verified (`verify_repairs`)
 
-### Source completeness proof (`check_complete`)
+A repair is **VERIFIED** only if every check below passes. A successful API call or upsert is
+never enough on its own.
 
-`pipeline.fetch_all_pages` gained an optional, observer-only `meta_out`. The return value,
-requests and stop rules are unchanged, and every existing caller leaves it unset.
+| Check | Failure goes to |
+|---|---|
+| Every repaired order and payment is returned by Revel (authoritative source) | NEEDS_REVIEW |
+| Every repaired order and payment is present locally | PARTIAL |
+| Same establishment, locally and in Revel | NEEDS_REVIEW |
+| Same Chicago business date (order or payment `created_date`) | NEEDS_REVIEW |
+| No difference on the compared fields (closed, deleted, totals, remaining due, amount, tip, refunded/deleted, payment date, updated date) | PARTIAL |
+| Each repaired payment's order is the same in Revel and locally, and present locally | NEEDS_REVIEW |
+| No payment whose order could not be resolved | NEEDS_REVIEW |
+| Each repaired order with money has items | PARTIAL |
+| Every item, modifier and history row the dependent fetch returned is stored | PARTIAL |
+| (Retry only) the re-fetch is provably complete | PARTIAL |
 
-The sweep accepts a fetch only if all of these hold:
-- every page reported the same `total_count`;
-- the record count equals it;
-- no page came back empty before `total_count` was reached;
-- every record has an id, with no duplicates.
+Notes on the item, modifier and history checks:
+- Modifiers are legitimately absent on about half of paid orders, so their check is "fetched equals
+  stored", not "present".
+- Over 30 days, 1 in 109,801 paid orders had no history rows in Revel. Such orders are listed in the
+  evidence and do not block verification.
 
-If `total_count` moves while paging (a store trading), it re-fetches **once** under a new
-archive key, then fails closed.
+**Source for verification:**
+- **In the run that repairs:** this run's provably complete fetch.
+- **On a retry:** a fresh, bounded, read-only re-fetch of exactly the repaired records —
+  `Order?establishment=E&id__in=…` and `Payment?establishment=E&order__in=…`.
+  - Each request is a single page and fails closed unless `total_count` equals the rows returned
+    and every row belongs to the requested ids.
+  - The Payment endpoint refuses `id` filtering; `order__in` was probed live and is checked row by
+    row.
+  - Re-fetch pages are archived under `window_completeness_verify_<sweep>_a<attempt>_*`.
+- **Order of steps:** retries run **after** this run's sweep, so an in-window record whose source
+  changed has already been re-repaired before it is re-verified. A change outside the window is
+  caught by the re-fetch and keeps the row PARTIAL until exhausted.
 
-The production trial saw the count move twice while stores were trading. Shepherd moved
-once, before the re-fetch existed, and failed closed; its rerun completed. Rosenberg moved on
-a later run, re-fetched once and completed.
+**Evidence kept:**
+- `details.verification`: the source used, attempt number, counts of orders, payments, items,
+  modifiers and history.
+- `details.events`: an append-only history of every step (repair, dependents, verify,
+  retry_started, retry), with reasons. A later attempt never erases an earlier one.
+- `error` holds the latest reason.
 
-`fetch_all_pages` itself still returns a partial list when a page comes back empty early.
-That is existing behaviour for the regular sync and is out of scope here; the sweep refuses
-such a list.
+## Crash and retry guarantees
 
-Linked orders outside the window are fetched with `Order?establishment=E&id__in=…` in
-single-page batches of 200. The sweep fails closed if the filter is not honoured. A live
-probe on 2026-11-29 confirmed the filter works and combines with `establishment`.
+| Point of failure | Result |
+|---|---|
+| Before the repair transaction commits (fetch, compare, any upsert) | Nothing persisted; row stays RUNNING, and the next run marks it ABANDONED and re-diffs |
+| Just after commit / during dependents / during verification | Repairs durable; row REPAIRING or PARTIAL with `pending_dependent_order_ids`; the next run retries and re-verifies |
+| Retry attempt | Counted durably **before** any work, so a crash mid-retry still uses it; at most `REVEL_COMPLETENESS_MAX_ATTEMPTS`, then RETRY_EXHAUSTED for an operator |
+| Same run invoked twice / later runs | Rows of the current run are never retried; a verified row is never retried again; upserts are idempotent |
+| Two sweeps of one store at once | The second gets SKIPPED_LOCKED (advisory lock) and fetches nothing |
+
+The sweep never moves a watermark, never edits a source record, and never deletes anything.
 
 ## Business dates (existing rules, nothing invented)
 
@@ -81,110 +106,117 @@ probe on 2026-11-29 confirmed the filter works and combines with `establishment`
 | payment business date | Chicago date of the **payment's** `created_date` (`v_payments_daily_v2`) | reconciliation |
 
 - `feature_dates` are the order dates of repaired orders. They are queued in
-  `feature_recompute_queue` (shadow_v2 only) and drained by the existing
-  `reprocess_dirty_features_v2.py`. Feature tables read only `orders_v2` and `order_items_v2`,
-  so a payment-only repair needs no recompute. Item dates are queued by the existing items sync.
-- `reconciliation_dates` are `feature_dates`, plus every repaired payment's date, plus its
-  linked order's date. They are recorded in the state row only. Reconciliation is a live view
-  (`chat_sql.revel_store_breakdown`), so there is nothing to recompute.
-- **Prepaid order:** the payment is days before; the order is dated 03:00 on the pickup day,
-  possibly after the window. The order is fetched by id, and both dates are recorded.
-- **Midnight crossing:** the order is on D and the payment on D+1. Both are recorded.
-- **Refund against an older ticket:** the refund's day, plus the old ticket's day. If the old
-  ticket changed, for example zeroed, it is repaired and its date is queued for recompute.
-- **Unresolvable order:** the payment is not written and no order date is guessed.
+  `feature_recompute_queue` (shadow_v2 only). Feature tables read only `orders_v2` and
+  `order_items_v2`.
+- `reconciliation_dates` are `feature_dates`, plus the dates of repaired payments, plus their
+  linked orders' dates. They are recorded only, because reconciliation is a live view.
+- **Prepaid order:** the order is fetched by id even when it falls after the window.
+- **Refund against an older ticket:** the old ticket is compared too, and repaired and queued if
+  it changed.
+- **Unresolved order:** the payment is not written, and no order date is guessed.
 
-**Limitation:** the monitor's Revel check re-evaluates only `lookback_days = 3` plus days with
-an open incident. A repaired payment on an older day is served correctly by AI Chat, because
-the verdict is computed live, but no monitor incident reflects it. `reconciliation_dates` is
-the evidence a future monitor change could read. That change is proposed in PR #52 and not
-done here.
+## Run report
+
+- **Per store:** `report["completeness"]["summary"]` gives the status, missing and stale counts,
+  records repaired, awaiting verification, source incomplete, unresolved payments, needs review,
+  and retry outcomes.
+- **Per run:** `pipeline.py` logs one `COMPLETENESS SWEEP:` line, as a WARNING when any store is not
+  VERIFIED or any retry did not verify.
+- **Primary contract unchanged:** this never feeds the primary run's failure list. A store can be a
+  sync SUCCESS while its completeness is PARTIAL.
+- **Notifications:** none are sent.
 
 ## State table: migration 66
 
-`revel_completeness_sweeps` holds one row per run and store, with:
-- status and counts;
-- repaired, pending, unresolved and local-only ids;
-- `feature_dates` and `reconciliation_dates`;
-- `details` (JSON) and `error`.
-
-The migration is additive and has no grants. If it is not applied, the sweep does nothing and
-reports `NOT_INSTALLED`.
-
-Useful queries:
+`revel_completeness_sweeps` is additive, has no grants, and can be applied repeatedly
+(`IF NOT EXISTS`; tested twice in a row). If it is missing, the sweep does nothing and reports
+`NOT_INSTALLED`.
 
 ```sql
 -- latest status per store
-SELECT DISTINCT ON (establishment_id) establishment_id, status, started_at, orders_missing,
-       orders_stale, payments_missing, payments_stale, repaired_order_ids, repaired_payment_ids, error
+SELECT DISTINCT ON (establishment_id) establishment_id, status, started_at, orders_missing, orders_stale,
+       payments_missing, payments_stale, repaired_order_ids, repaired_payment_ids, error
 FROM revel_completeness_sweeps ORDER BY establishment_id, id DESC;
 -- anything needing a person
-SELECT * FROM revel_completeness_sweeps
-WHERE status IN ('PARTIAL','RETRY_EXHAUSTED','NEEDS_REVIEW','BLOCKED_MASS_DIFFERENCE','SOURCE_INCOMPLETE')
+SELECT id, establishment_id, status, attempts, error, details->'events'
+FROM revel_completeness_sweeps
+WHERE status IN ('PARTIAL','RETRY_EXHAUSTED','NEEDS_REVIEW','BLOCKED_MASS_DIFFERENCE','SOURCE_INCOMPLETE','REPAIRING')
 ORDER BY id DESC;
 ```
 
 ## Configuration
 
-| Variable | Default | Meaning |
+| Variable | Default | Proposed pilot |
 |---|---|---|
-| `REVEL_COMPLETENESS_SWEEP_DAYS` | `0` (off) | Trailing Chicago days plus today (to now minus 2 min) |
-| `REVEL_COMPLETENESS_MAX_REPAIRS` | `2000` | More differences than this means nothing is written (BLOCKED) |
-| `REVEL_COMPLETENESS_MAX_ATTEMPTS` | `3` | Dependent retries per PARTIAL sweep (one per scheduled run), then RETRY_EXHAUSTED |
+| `REVEL_COMPLETENESS_SWEEP_DAYS` | `0` (off) | `7` (7 Chicago days plus today, to now minus 2 min) |
+| `REVEL_COMPLETENESS_MAX_REPAIRS` | `2000` | `200` (larger means BLOCKED, nothing written) |
+| `REVEL_COMPLETENESS_MAX_ATTEMPTS` | `3` | `3` |
 
-## Measured cost (read-only production trial, 2026-11-29)
+## Measured cost (read-only production trials, 2026-11-29)
 
 | Scope | API requests | Runtime | Peak RSS |
 |---|---|---|---|
-| 7 days + today, 12 stores (serial) | 71 (+ re-fetch when a trading store moves) | 368 s | Python 310 MB (process tree incl. Playwright driver 628 MB) |
-| 30 days, Rosenberg (largest store) | 75 (incl. 1 re-fetch) | 437 s | Python 523 MB (tree 904 MB) |
+| 7 days + today, 12 stores (17:22 UTC, final code) | 74 | 354 s | Python 296 MB (process tree incl. Playwright driver 656 MB) |
+| 7 days + today, 12 stores (16:52 UTC, earlier code) | 71 + 9 (Shepherd rerun) | 368 s | Python 310 MB |
+| 30 days, Rosenberg (largest store) | 75 (incl. 1 re-fetch) | 437 s | Python 523 MB |
+| Retry re-verification (per repaired sweep) | 2 (one Order, one Payment page per 200 ids) | seconds | negligible |
 
-- **Regular sync:** 16–22 min at a 1.0–1.3 GB peak (`journalctl`, last 8 runs).
-- **Sweep inside the sync:** about +6 min and about +200 MB at the largest store; data is
-  released between stores. The sync finishes around 09:25 CT.
-- **Next jobs:** the HME retry is at 10:15 CT and the Revel self-heal at 11:30 CT, so nothing
-  overlaps. Backup (02:30), loyalty (04:15), HME (05:30) and R365 (07:00) all run earlier.
-- **30-day weekly verification for all 12 stores:** estimated 500–600 requests, 45–60 min, and
-  about 520 MB for the largest store in a single pass. That is feasible only as a separate,
-  memory-limited unit that reads in 7-day slices, at a quiet hour. **Not added** — it needs
-  separate approval.
+Headroom:
+- **Regular sync:** 16–22 min at a 1.0–1.3 GB peak (last 8 runs). The sweep adds about 6 min and
+  about 180 MB at the largest store; data is released between stores.
+- **Host:** about 2.2 GB available on the 4 GB VPS, so roughly 1.5 GB peak leaves headroom.
+- **Schedule:** the sync finishes around 09:25 CT. The next jobs are the HME retry at 10:15 and the
+  Revel self-heal at 11:30. Backup (02:30), loyalty (04:15), HME (05:30) and R365 (07:00) run
+  earlier, so nothing overlaps.
+- **30-day weekly verification:** feasible only as a separate, memory-limited unit in 7-day slices.
+  Not added.
 
-## Pilot (recommended, after review and approval)
+## Pilot (after review and approval)
 
 1. Apply `migrations/66_revel_completeness_sweep.sql`, then deploy the code with the sweep
-   still **off**. Confirm one normal sync.
-2. Set `REVEL_COMPLETENESS_SWEEP_DAYS=7` and `REVEL_COMPLETENESS_MAX_REPAIRS=200` in the
-   release `.env` for the pilot. The trial found 0–2 genuine differences per store per week,
-   so 200 is a wide margin and a far tighter guard than 2000.
-3. For a week, review the latest-status query each day. Expect VERIFIED, with occasional
-   repairs that each match a Revel record. Investigate any NEEDS_REVIEW or PARTIAL.
-4. Then raise the cap if wanted, and decide on the monitor integration (PR #52).
+   **off**. Confirm one normal sync, with no `COMPLETENESS SWEEP` line.
+2. Add the three pilot values above to the release `.env`. The next 09:00 CT run picks them up;
+   no restart is needed.
+3. **First week, each morning after the sync (about 09:30 CT):**
+   1. `grep "COMPLETENESS SWEEP" /var/log/laynes/run_$(date +%F).log`: 12 stores checked.
+   2. Run the latest-status query: expect VERIFIED for every store.
+   3. Run the needs-a-person query, and for each row:
+      - **PARTIAL:** read `details.events`. It must become VERIFIED within 3 runs.
+      - **NEEDS_REVIEW:** inspect the reasons against Revel by hand.
+      - **SOURCE_INCOMPLETE:** acceptable once a store; repeated means investigate.
+      - **BLOCKED:** stop the pilot (`DAYS=0`) and investigate.
+   4. For every repair, spot-check one repaired id against Revel and the raw pages
+      (`/var/lib/laynes/raw_revel/*/…/window_completeness*`).
+   5. Confirm the run's runtime and memory (`journalctl -u revel-daily-sync | grep Consumed`):
+      below 30 min and 1.6 GB.
+   6. Confirm reconciliation verdicts did not change unexpectedly: compare the monitor's open
+      Revel incidents before and after each repair date.
+4. After a clean week, decide whether to keep 200 or raise the cap, and whether to add the monitor
+   grant (PR #52).
 
 ## Rollback
 
-- **Disable:** set `REVEL_COMPLETENESS_SWEEP_DAYS=0` (or remove it). No restart is needed;
-  the next scheduled run reads `.env`.
-- **Code:** redeploy the previous release SHA. The sweep is the only new caller, and
-  `fetch_all_pages(meta_out=None)` is unchanged.
-- **Data:** a repair is an upsert of the current Revel record into the v2 tables, the same as
-  the regular sync would do. There is no separate data rollback.
-  - Any single repair can be traced through `repaired_order_ids` / `repaired_payment_ids` and
-    the raw pages under `window_completeness*`.
-  - It can be reverted from the raw archive of the earlier run if ever required.
-- **Schema:** `DROP TABLE revel_completeness_sweeps;` only after the sweep is disabled.
+- **Disable without deleting anything:** set `REVEL_COMPLETENESS_SWEEP_DAYS=0` (or remove it). The
+  next run reads `.env` and the sweep returns `{"enabled": false}` before any query. The state
+  table and raw archives stay as audit history.
+- **Code:** redeploy the previous release SHA. `fetch_all_pages(meta_out=None)` and the primary
+  sync are byte-identical to the deployed release.
+- **Data:** a repair is an upsert of the current Revel record into the v2 tables, the same as the
+  regular sync. Each one is traceable through `repaired_*_ids`, `details.events` and the raw pages.
+- **Schema:** `DROP TABLE revel_completeness_sweeps;` only if ever required, after disabling. This
+  is not needed for rollback.
 
 ## Known limitations
 
-- A record Revel never returns for a `created_date` query cannot be found. The sweep proves
-  completeness of what the API reports (`total_count`), not of Revel's database.
-- Only reconciliation fields are compared. `customer` and other non-financial fields can drift
-  (see above).
-- Order items, modifiers and history are re-fetched only for repaired orders, and a change to
-  an item without an order change is not detected. The existing items self-heal covers
-  "money but no items".
-- Retries of 429/5xx use the existing fixed 5 s × 3 policy with no Retry-After; a persistent
-  error fails the store closed (SOURCE_INCOMPLETE) until the next day.
-- No per-store lock exists in the regular sync. The sweep's advisory lock prevents two sweeps
-  of one store; the regular sync is serialised by its single systemd oneshot unit.
-- Older days changed by a repair are not re-checked by the monitor (lookback 3 days); see
-  PR #52.
+- A record the API never returns cannot be found. Completeness is proven against what the API
+  reports (`total_count`), not against Revel's database.
+- Only reconciliation fields are compared. `customer` and other non-financial fields can drift.
+- A source change to a record **outside** the window after a partial repair cannot be re-repaired
+  by the sweep. The retry keeps it PARTIAL and then RETRY_EXHAUSTED for an operator; it is never
+  VERIFIED.
+- The regular sync's `fetch_all_pages` still returns a partial list on an early empty page. This
+  is existing behaviour and out of scope; the sweep refuses such a list.
+- 429/5xx use the existing fixed 5 s × 3 retries with no Retry-After handling. A persistent error
+  fails the store closed until the next day.
+- The monitor re-checks only 3 days (PR #52), and the state table is not yet visible to the
+  monitor role (a grant is proposed in PR #52).

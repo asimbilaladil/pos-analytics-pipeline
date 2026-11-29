@@ -287,8 +287,15 @@ check("retries re-verify against a fresh Revel re-fetch, never on dependents alo
       "fetch_by_id(context, est_id" in csrc_ if (csrc_ := open("revel_completeness.py").read()) else False)
 check("retries run after this run's sweep (changed in-window records are re-repaired first)",
       csrc_.index("stats[\"status\"] = _sweep(") < csrc_.index("stats[\"retries\"] = retry_pending("))
-check("primary-sync gate passed: skipped when this store's orders or payments failed",
-      "primary_ok=primary_ok" in seg and 'for r in ("orders", "payments")' in seg)
+check("primary-sync gate: skipped unless orders, payments, items and history all synced for this store",
+      "primary_ok=primary_ok" in seg and 'for r in ("orders", "payments", "order_items", "order_history")' in seg)
+import re as _re
+_gate = _re.search(r"primary_ok = (all\(.*?\)\))", seg, _re.S).group(1)
+_ok = lambda rep: eval(_gate, {"report": rep})
+check("gate truth table: all ok -> run; any primary resource failed (rows_failed -1) -> skip",
+      _ok({"orders": {"rows_failed": 0}, "payments": {}, "order_items": {}, "order_history": {}})
+      and not _ok({"orders": {}, "payments": {}, "order_items": {"rows_failed": -1}, "order_history": {}})
+      and not _ok({"orders": {}, "payments": {"rows_failed": -1}, "order_items": {}, "order_history": {}}))
 check("called after the orders watermark decision (the sweep never gates or moves it)",
       seg.index("commit_orders_watermark(") < seg.index("completeness_sweep("))
 check("default REVEL_COMPLETENESS_SWEEP_DAYS is 0 (off)", C.SWEEP_DAYS == 0 or os.environ.get("REVEL_COMPLETENESS_SWEEP_DAYS"))
