@@ -68,9 +68,15 @@ def mounts(ctx) -> list[CheckResult]:
 
     The backup units refuse to run without their mount (AssertPathIsMountPoint),
     which leaves them inactive -- not failed -- so a detached Volume used to
-    surface only as a stale backup a day later. This reads /proc/self/mountinfo
-    every health pass and compares the device actually mounted at the path with
-    the block device of the expected filesystem UUID."""
+    surface only as a stale backup a day later. This reads the HOST mount table
+    (/proc/1/mountinfo; see read_mountinfo) every health pass and compares the
+    device actually mounted at the path with the block device of the expected
+    filesystem UUID.
+
+    Read-only means the host mount is ro OR the filesystem itself is ro (super
+    options, e.g. ext4 errors=remount-ro). The monitor's own sandbox view
+    (ProtectSystem=strict remounts everything ro inside the unit) is never used
+    for that verdict."""
     c = ctx.cfg["infra"]
     out = []
     req = c.get("required_mounts") or []
@@ -106,7 +112,7 @@ def mounts(ctx) -> list[CheckResult]:
             fail("mount_missing", f"{label} is not mounted", f"nothing mounted at {path}", ev)
             continue
         e = here[-1]                           # the last entry is the visible one
-        opts = set(e["options"].split(","))
+        opts = set(e["options"].split(",")) | set((e.get("super_options") or "").split(","))
         if uuid and expected_dev is None:
             fail("mount_device_missing", f"{label}: its disk is not attached",
                  f"no block device for UUID {uuid}; {path} shows {e['source']}", ev)
@@ -117,7 +123,8 @@ def mounts(ctx) -> list[CheckResult]:
             fail("mount_wrong_root", f"{label} is bound from the wrong directory",
                  f"{path} binds {e['root']}, expected {m['root']}", ev)
         elif "ro" in opts:
-            fail("mount_read_only", f"{label} is mounted read-only", e["options"], ev)
+            fail("mount_read_only", f"{label} is mounted read-only",
+                 f"mount {e['options']}; filesystem {e.get('super_options') or '?'}", ev)
         else:
             out.append(CheckResult(state=OK, title=f"{label} mounted",
                                    actual=f"{e['source']}{'[' + e['root'] + ']' if e['root'] != '/' else ''} "
@@ -131,7 +138,20 @@ def _unescape_mount(s: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
 
 
-def read_mountinfo(path: str = "/proc/self/mountinfo") -> list[dict]:
+# PID 1's mount namespace is the host's. The monitor units run with
+# ProtectSystem=strict, whose private namespace shows every mount read-only, so
+# /proc/self/mountinfo would report the backup Volume as "ro" although the host
+# (and the backup units) mount it rw. /proc/self is only a fallback.
+HOST_MOUNTINFO = "/proc/1/mountinfo"
+SELF_MOUNTINFO = "/proc/self/mountinfo"
+
+
+def read_mountinfo(path: str | None = None) -> list[dict]:
+    if path is None:
+        try:
+            return read_mountinfo(HOST_MOUNTINFO)
+        except OSError:
+            path = SELF_MOUNTINFO
     out = []
     with open(path) as fh:
         for line in fh:
@@ -141,7 +161,8 @@ def read_mountinfo(path: str = "/proc/self/mountinfo") -> list[dict]:
                 continue
             out.append({"dev": f[2], "root": _unescape_mount(f[3]),
                         "mount_point": _unescape_mount(f[4]), "options": f[5],
-                        "fstype": p[0], "source": _unescape_mount(p[1])})
+                        "fstype": p[0], "source": _unescape_mount(p[1]),
+                        "super_options": p[2] if len(p) > 2 else ""})
     return out
 
 

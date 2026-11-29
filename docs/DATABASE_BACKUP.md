@@ -240,8 +240,11 @@ disk. Without a mount check, a detached Volume showed up only as a missing or
 stale scheduled backup, up to the next data-tier pass and with the wrong cause.
 
 `infra.required_mounts` makes it a direct, 5-minute health-tier check. It reads
-`/proc/self/mountinfo` and compares the device mounted at the path with the
-block device of the expected filesystem UUID (`/dev/disk/by-uuid/<uuid>`):
+the host mount table, `/proc/1/mountinfo` (falling back to `/proc/self/mountinfo`
+only if that is unreadable), and compares the device mounted at the path with the
+block device of the expected filesystem UUID (`/dev/disk/by-uuid/<uuid>`).
+The host table matters: the monitor units run with `ProtectSystem=strict`, and
+inside that sandbox every mount, the Volume included, is shown read-only.
 
 | Finding | Category | Severity |
 |---|---|---|
@@ -249,7 +252,7 @@ block device of the expected filesystem UUID (`/dev/disk/by-uuid/<uuid>`):
 | the UUID's disk is not attached | `mount_device_missing` | HIGH |
 | path served by another device (e.g. the root disk) | `mount_wrong_device` | HIGH |
 | right disk, wrong bound directory | `mount_wrong_root` | HIGH |
-| mounted read-only (ext4 `errors=remount-ro`) | `mount_read_only` | HIGH |
+| host mount read-only, or the filesystem itself read-only (super options `ro`, e.g. ext4 `errors=remount-ro`) | `mount_read_only` | HIGH |
 | mount table unreadable | `mount_unknown` | HIGH |
 
 ```toml
