@@ -635,14 +635,20 @@ def fail_run(conn, run_id, code, message, fetch=None):
 
 
 def _replace(cur, table, pk_cols, value_cols, rows, run_id, scope_sql, scope_params,
-             stamp=None, deletion=None):
+             stamp=None, deletion=None, uncompared=()):
     """Make `table` hold exactly `rows` within one scope. Returns
     (upserted, changed, deleted). Rows the source no longer reports for the
     scope (a re-classified or reversed posting) are deleted, so a refresh is a
     faithful replacement, and re-running the same payload changes nothing.
     stamp = {column: value} written on every row but NOT compared (e.g. the
-    fetch time), so it never counts as a change."""
+    fetch time), so it never counts as a change.
+    uncompared = per-row columns that are written (kept current) but NOT
+    compared: source metadata that moves on its own (e.g. a location's data
+    coverage dates), so it never counts as a change to the scope's figures.
+    `changed` counts only rows whose value_cols differ, by exact equality (money
+    is Decimal end to end, so Decimal('1.0') == Decimal('1.00'); NULL is not zero)."""
     stamp = stamp or {}
+    uncompared = list(uncompared)
     cur.execute(f"SELECT {', '.join(pk_cols)}, {', '.join(value_cols)} FROM {table} "
                 f"WHERE {scope_sql}", scope_params)
     before = {tuple(r[:len(pk_cols)]): tuple(r[len(pk_cols):]) for r in cur.fetchall()}
@@ -657,13 +663,14 @@ def _replace(cur, table, pk_cols, value_cols, rows, run_id, scope_sql, scope_par
                   if before.get(tuple(r[c] for c in pk_cols)) != tuple(r[c] for c in value_cols))
     if rows:
         extra = list(stamp)
-        cols = pk_cols + value_cols + extra + ["ingest_run_id"]
-        upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in value_cols + extra + ["ingest_run_id"])
+        written = value_cols + uncompared
+        cols = pk_cols + written + extra + ["ingest_run_id"]
+        upd = ", ".join(f"{c} = EXCLUDED.{c}" for c in written + extra + ["ingest_run_id"])
         psycopg2.extras.execute_values(
             cur,
             f"INSERT INTO {table} ({', '.join(cols)}) VALUES %s "
             f"ON CONFLICT ({', '.join(pk_cols)}) DO UPDATE SET {upd}, updated_at = now()",
-            [tuple(r[c] for c in pk_cols + value_cols) + tuple(stamp.values()) + (run_id,)
+            [tuple(r[c] for c in pk_cols + written) + tuple(stamp.values()) + (run_id,)
              for r in rows],
             page_size=1000)
     return len(rows), changed, len(gone)
@@ -672,11 +679,17 @@ def _replace(cur, table, pk_cols, value_cols, rows, run_id, scope_sql, scope_par
 _ACCOUNT_VALS = ["account_number", "account_name", "account_type", "parent_account_id",
                  "parent_account_number", "analytics_category", "mapping_status"]
 _EXPENSE_PK = ["r365_location_id", "fiscal_year", "period_number", "analytics_category"]
+# Compared: the period's figures and how they are classified. A difference here is a
+# genuine change to the period (and, for a FINAL period, raises the monitor's alert).
 _EXPENSE_VALS = ["establishment_id", "store_name", "period_start", "period_end", "row_kind",
                  "expense_amount", "approved_amount", "transaction_count", "account_count",
                  "source_quality", "transaction_detail_amount", "migrated_summary_amount",
-                 "data_status", "coverage_start", "coverage_end", "transaction_detail_start",
-                 "source_updated_at"]
+                 "data_status"]
+# Written but NOT compared: per-LOCATION data-coverage dates the source reports on every
+# row. They move whenever the location posts anything (in any period) or older history
+# is backfilled, so they are not a change to this period's figures. (source_updated_at,
+# the source's sync time, is written as a stamp in write_period, also not compared.)
+_EXPENSE_META = ["coverage_start", "coverage_end", "transaction_detail_start"]
 _CAND_PK = ["r365_location_id", "fiscal_year", "period_number", "account_number"]
 _CAND_VALS = ["account_name", "candidate_category", "establishment_id", "expense_amount"]
 _ACCT_PERIOD_PK = ["r365_location_id", "gl_account_id", "bucket_key"]
@@ -745,15 +758,17 @@ def write_period(conn, run_id, plan, fetch, allow_mass_delete=False):
     """Replace one fiscal period's rows in all three period tables. Caller commits."""
     fy, pn = plan["fiscal_year"], plan["period_number"]
     sync_at = plan["source_last_sync_at"]
-    for r in plan["expense_rows"]:
-        r["source_updated_at"] = sync_at
     # Deletions only on a COMPLETE source response; otherwise upsert-only (deferred).
     deletion = {"allow": plan["status"] == STATUS_COMPLETE,
                 "override": bool(allow_mass_delete) and plan["status"] == STATUS_COMPLETE}
     with conn.cursor() as cur:
+        # The source's sync time changes on every refresh and the coverage dates move
+        # with any later posting: both are stored, neither counts as a changed row
+        # (they made every scheduled refresh of a FINAL period look like a source change).
         e = _replace(cur, "r365_financial_period_expense", _EXPENSE_PK, _EXPENSE_VALS,
                      plan["expense_rows"], run_id,
-                     "fiscal_year = %s AND period_number = %s", (fy, pn), deletion=deletion)
+                     "fiscal_year = %s AND period_number = %s", (fy, pn), deletion=deletion,
+                     stamp={"source_updated_at": sync_at}, uncompared=_EXPENSE_META)
         c = _replace(cur, "r365_financial_candidate_expense", _CAND_PK, _CAND_VALS,
                      plan["candidate_rows"], run_id,
                      "fiscal_year = %s AND period_number = %s", (fy, pn), deletion=deletion)
