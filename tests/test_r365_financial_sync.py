@@ -173,7 +173,8 @@ calls, finished = [], {}
 orig = (L._replace, L._finish)
 
 
-def fake_replace(cur, table, pk, vals, rows, run_id, scope_sql, scope_params, stamp=None, deletion=None):
+def fake_replace(cur, table, pk, vals, rows, run_id, scope_sql, scope_params, stamp=None, deletion=None,
+                 uncompared=()):
     calls.append((table, deletion))
     if deletion is not None and not deletion["allow"]:
         deletion.setdefault("deferred", {})[table] = 7
