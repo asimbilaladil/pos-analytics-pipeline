@@ -393,6 +393,44 @@ volume. Times include connection setup:
 
 OpenAI stays **unapproved** for bank data: `BANK_CHAT_PROVIDERS` must contain only `anthropic`, and bank conversations cannot switch to OpenAI (HTTP 409).
 
+## Release procedure for PR #58 (after independent review and merge; prepared, not executed)
+
+1. **Verify the merge.**
+   - The merge SHA on `sidebar-redesign` is the one approved.
+   - Its tree equals the reviewed PR head.
+   - `git diff --name-only 1543af6 <merge>` lists only this PR's files.
+2. **Preflight.**
+   - Monitor shows backup freshness and restore OK, and disk OK.
+   - PostgreSQL, `laynes-api`, `laynes-mcp`, nginx and the frontend are healthy.
+   - No chat job is queued or running.
+   - `bank_statements` = 213 and `bank_transactions` = 13,850.
+   - Migration 71 objects are absent.
+3. **Rollback snapshot.** Create `/root/deploy-backups/<ts>-pr58/` and record in it:
+   - previous SHA and config checksums;
+   - the `/var/www` frontend tarball;
+   - bank, grant and run counts;
+   - `ROLLBACK.md`.
+4. **Deploy.** `git -C /root/pos-analytics-pipeline-release checkout --detach <merge>`. There are no frontend changes in this PR. Restart `laynes-api` only, with no chat job active.
+5. **Migrate.** Apply `migrations/71_bank_chat_redaction_retention.sql` as `laynes_user`, with `lock_timeout` 5s.
+6. **Verify as the REAL role**, using `/etc/laynes/bank-chat.env` and a temporary grant-free check:
+   - `SELECT description_search FROM v_bank_transactions_llm` fails with 42703;
+   - base tables and `bank_transaction_source_text` return 42501;
+   - with no user setting, every view returns 0 rows;
+   - no SECURITY DEFINER function is executable by `laynes_bank_ro`;
+   - `information_schema.role_table_grants` for the role lists exactly the eight views.
+7. **Bank data unchanged.** The 213 / 13,850 / 30 counts and `max(updated_at)` are unchanged.
+8. **Health.** The API answers (401 unauthenticated), the site returns 200, `/mcp/` returns 200, and the monitor shows no new failures. The R365, Revel and HME timers are untouched.
+9. **Still disabled.** No `BANK_CHAT_*` variable in the `laynes-api` process environment, and `bank_chat_access` is empty.
+10. **Prepare, but do not execute,** the grant commands and the retention unit install (next section).
+
+**Rollback:**
+- Check out `1543af6` and restart `laynes-api`.
+- As owner, re-create `v_bank_transactions_llm` from migration 70.
+- `DROP TABLE bank_payee_allowlist, bank_chat_retention_runs`.
+- `ALTER TABLE chat_conversations DROP COLUMN legal_hold`.
+
+Bank data is never touched.
+
 ## Activation for all six users (after approval)
 
 1. **Apply migration 71** as `laynes_user`. It is additive and recreates one view.
