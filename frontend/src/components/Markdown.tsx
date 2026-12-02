@@ -32,6 +32,10 @@ export function Markdown({ children }: { children: string }) {
             <blockquote className="mb-3 border-l-2 border-line pl-3 text-ink-500" {...p} />
           ),
           hr: () => <hr className="my-5 border-line" />,
+          // Never fetch images named by model output: text the model reads
+          // (e.g. a bank transaction memo) could make it emit an image URL that
+          // carries data out on render, with no click. Show the alt text only.
+          img: ({ alt }) => <span className="text-ink-500">{alt ? `[image: ${alt}]` : '[image]'}</span>,
           // `w-full` (width:100%) pinned the table to the container, so the
           // wrapper's overflow-x-auto could never engage: with nowrap headers
           // the browser squeezed the columns until the header labels ran

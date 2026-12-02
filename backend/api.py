@@ -25,6 +25,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
+import bank_chat  # noqa: E402  (repo root is on sys.path above)
+
 from . import chat as chat_svc
 from . import jobs as jobs_svc
 
@@ -273,6 +275,16 @@ def _ask(cid: int, question: str, model: str | None, user,
     else:
         if not convo.owned(cid, user["id"]):
             raise HTTPException(status_code=404, detail="Conversation not found")
+        # Earlier answers in a bank conversation may quote bank figures and the
+        # whole history is replayed to the provider: only a provider approved
+        # for bank data (and only while the feature is on) may continue it.
+        if (convo.has_bank_data(cid)
+                and not bank_chat.provider_allowed(chat_svc.provider_of(model))):
+            raise HTTPException(
+                status_code=409,
+                detail="This conversation contains bank information and can only "
+                       "continue with an approved AI model. Please start a new "
+                       "conversation.")
         convo.set_model(cid, model)
 
     history = convo.messages(cid, user["id"]) or []
@@ -320,7 +332,19 @@ def _ask(cid: int, question: str, model: str | None, user,
         """
         log.info("chat_job generate job_id=%s provider=%s model=%s",
                  job_id, chat_svc.provider_of(model), model)
-        answer, steps, dur, error = chat_svc.ask(history, question, model, attachments)
+        # The authenticated user, bound for this job only: bank tools (when
+        # enabled) are scoped by the database to this user's granted accounts.
+        with bank_chat.as_user(uid):
+            answer, steps, dur, error = chat_svc.ask(history, question, model, attachments)
+        if bank_chat.steps_used_bank(steps):
+            # Flag BEFORE the answer is stored, so a stored bank answer always
+            # carries the marker (chat_query_log is best-effort). If the flag
+            # cannot be written, the answer is not kept.
+            try:
+                convo.mark_bank_data(cid)
+            except Exception:                       # noqa: BLE001
+                answer = ("The answer could not be stored safely. Please try again.")
+                error = error or "BankFlagError: conversation could not be marked"
         assistant_id = convo.add_message_returning_id(cid, "assistant", answer)
         convo.touch(cid)
         convo.log_query(uid, question, steps, answer, error, dur,
@@ -420,6 +444,11 @@ def admin_get_conversation(cid: int, admin=Depends(admin_user)):
     if not found:
         raise HTTPException(status_code=404, detail="Conversation not found")
     row, msgs = found
+    if row["user_id"] != admin["id"] and convo.has_bank_data(cid):
+        # Bank answers are visible only to the user who asked (grants are per
+        # user); an administrator sees the questions, not the bank figures.
+        msgs = [dict(m, content=convo.BANK_WITHHELD) if m["role"] == "assistant" else m
+                for m in msgs]
     return ConversationDetail(id=row["id"], title=row["title"], model=row["model"],
                               messages=[_message_out(m) for m in msgs])
 
@@ -430,6 +459,11 @@ def export_conversation(cid: int, user=Depends(current_user)):
     payload = convo.export_payload(cid, user["id"])
     if not payload:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    if convo.has_bank_data(cid):
+        # No uncontrolled copies of bank answers (an export could be imported
+        # and replayed to a provider that is not approved for bank data).
+        raise HTTPException(status_code=409,
+                            detail="Conversations containing bank information cannot be exported.")
     data = json.dumps(payload, indent=2).encode()
     safe = "".join(ch for ch in payload["title"] if ch.isalnum() or ch in " -_")[:60].strip()
     return StreamingResponse(

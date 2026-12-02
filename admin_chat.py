@@ -634,6 +634,16 @@ def touch_conversation(conversation_id, title=None):
                (conversation_id,), fetch=None, commit=True)
 
 
+def _has_bank_data(conversation_id) -> bool:
+    """Same rule as backend.conversations.has_bank_data; fails closed."""
+    import bank_chat
+    try:
+        row = _query(bank_chat.BANK_CONVERSATION_SQL, {"c": conversation_id}, fetch="one")
+    except Exception:
+        return True
+    return bool(row and (row["has_bank"] if isinstance(row, dict) else row[0]))
+
+
 def save_message(conversation_id, role, content):
     _query("INSERT INTO chat_messages (conversation_id, role, content) VALUES (%s,%s,%s)",
            (conversation_id, role, content), fetch=None, commit=True)
@@ -923,6 +933,8 @@ def history_sidebar(user):
 
         cid = st.session_state.get("conversation_id")
         full = load_conversation_full(cid, user["id"]) if cid else None
+        if full and _has_bank_data(cid):
+            full = None              # bank conversations are never exported
         with st.container(key="dl_convo"):
             st.download_button(
                 "Export conversation",
@@ -1057,6 +1069,12 @@ def chat_screen():
 
     is_new_conversation = st.session_state.get("conversation_id") is None
     model_choice = st.session_state.get("model_choice", chat_sql.MODEL)
+    if not is_new_conversation and _has_bank_data(st.session_state.conversation_id):
+        # This legacy app has no Bank Intelligence controls: a conversation
+        # that contains bank answers must not be replayed to any model here.
+        st.error("This conversation contains bank information and can only be "
+                  "continued in the main Laynes Intelligence app.")
+        st.stop()
     if is_new_conversation:
         st.session_state.conversation_id = create_conversation(
             user["id"], _auto_title(prompt), model=model_choice)

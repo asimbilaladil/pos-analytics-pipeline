@@ -193,6 +193,28 @@ def admin_conversation(conversation_id):
     return convo, messages(conversation_id, convo["user_id"], with_model=True) or []
 
 
+def has_bank_data(conversation_id) -> bool:
+    """True once any turn of this conversation ran a Bank Intelligence tool."""
+    import bank_chat
+    try:
+        row = query(bank_chat.BANK_CONVERSATION_SQL, {"c": conversation_id}, fetch="one")
+    except Exception:
+        return True                      # fail closed: treat as bank-bearing
+    return bool(row and next(iter(row.values())))
+
+
+def mark_bank_data(conversation_id) -> None:
+    """Durably flag a conversation as bank-bearing. Raises if it cannot."""
+    import bank_chat
+    row = query(bank_chat.MARK_BANK_CONVERSATION_SQL, (conversation_id,), fetch="one", commit=True)
+    if not row:
+        raise RuntimeError("conversation not found")
+
+
+BANK_WITHHELD = ("[Answer withheld: this conversation contains Bank Intelligence data, "
+                 "which is visible only to the user who asked.]")
+
+
 def auto_title(first_prompt: str) -> str:
     t = " ".join((first_prompt or "").split())
     return (t[:57] + "…") if len(t) > 58 else (t or "New chat")
