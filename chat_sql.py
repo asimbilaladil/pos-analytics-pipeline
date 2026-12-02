@@ -35,6 +35,7 @@ import r365_financial_freshness as R365_FRESH  # noqa: E402  (shared with the da
 from pglast import ast, parse_sql
 from pglast.parser import ParseError
 
+import bank_chat
 import chat_providers
 import financial_guard
 import hme_trust_sql
@@ -6472,8 +6473,14 @@ def answer_question(history: list[dict], question: str, model: str | None = None
     forced synthesis -- is executed here, identically, for both providers.
     """
     model = model or MODEL
+    # Bank tools (bank_chat.py) are offered ONLY when enabled, the provider is
+    # approved for bank data and the authenticated user has authorized
+    # accounts; otherwise [] and this turn is exactly as before.
+    bank_tools = bank_chat.tools_for_request(
+        chat_providers.PROVIDER_OPENAI if chat_providers.is_openai_model(model)
+        else chat_providers.PROVIDER_ANTHROPIC)
     provider = chat_providers.make_provider(
-        model, [CHECK_DATA_TOOL, RUN_SQL_TOOL],
+        model, [CHECK_DATA_TOOL, RUN_SQL_TOOL] + bank_tools,
         anthropic_timeout=ANTHROPIC_TIMEOUT_SECONDS,
         anthropic_max_retries=ANTHROPIC_MAX_RETRIES)
     history, resume_note = annotate_history(history)
@@ -6512,6 +6519,8 @@ def answer_question(history: list[dict], question: str, model: str | None = None
     ]
     if resume_note:
         system.append({"type": "text", "text": resume_note})
+    if bank_tools:
+        system.append({"type": "text", "text": bank_chat.BANK_RULES})
     # FINANCIAL_WASTE_REVIEW: a fixed window, three set-based queries and a hard
     # run_sql budget instead of open-ended exploration.
     review = None
@@ -6643,9 +6652,20 @@ def answer_question(history: list[dict], question: str, model: str | None = None
                 steps.append(step)
                 continue
 
+            if block.name in bank_chat.TOOL_NAMES and bank_tools:
+                # Read-only bank tools: validated arguments, fixed SQL, scoped
+                # by the database to the authenticated user's accounts. The
+                # step records arguments and a row count, never rows.
+                _t = time.perf_counter()
+                content, step, is_err = bank_chat.dispatch(block.name, block.input)
+                _timing(timings, f"bank:{block.name}", time.perf_counter() - _t)
+                steps.append(step)
+                tool_results.append((block.id, content, is_err))
+                continue
+
             if block.name != "run_sql":
                 # Every call gets a result (OpenAI rejects an unanswered call);
-                # only check_data and run_sql exist.
+                # only check_data, run_sql and (when offered) the bank tools exist.
                 tool_results.append((block.id, f"ERROR: unknown tool {block.name!r}", True))
                 continue
 

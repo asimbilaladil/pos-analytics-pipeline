@@ -25,6 +25,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
+import bank_chat  # noqa: E402  (repo root is on sys.path above)
+
 from . import chat as chat_svc
 from . import jobs as jobs_svc
 
@@ -320,7 +322,10 @@ def _ask(cid: int, question: str, model: str | None, user,
         """
         log.info("chat_job generate job_id=%s provider=%s model=%s",
                  job_id, chat_svc.provider_of(model), model)
-        answer, steps, dur, error = chat_svc.ask(history, question, model, attachments)
+        # The authenticated user, bound for this job only: bank tools (when
+        # enabled) are scoped by the database to this user's granted accounts.
+        with bank_chat.as_user(uid):
+            answer, steps, dur, error = chat_svc.ask(history, question, model, attachments)
         assistant_id = convo.add_message_returning_id(cid, "assistant", answer)
         convo.touch(cid)
         convo.log_query(uid, question, steps, answer, error, dur,
