@@ -2,6 +2,8 @@
 """Manage which app users may see which bank accounts in AI Chat.
 
   bank_chat_grants.py --list
+  bank_chat_grants.py --verify                    # what each active user can see, via the real bank role
+  bank_chat_grants.py --grant --user-id N --all-current-accounts --by NAME
   bank_chat_grants.py --grant  (--user-id N | --user EMAIL) (--account NNNN | --entity "LEGAL ENTITY") --by NAME [--note TEXT]
   bank_chat_grants.py --revoke (--user-id N | --user EMAIL) (--account NNNN | --entity "LEGAL ENTITY") --by NAME
 
@@ -61,11 +63,14 @@ def main(argv=None):
     m.add_argument("--list", action="store_true")
     m.add_argument("--grant", action="store_true")
     m.add_argument("--revoke", action="store_true")
+    m.add_argument("--verify", action="store_true")
     ap.add_argument("--user", help="email")
     ap.add_argument("--user-id", type=int)
     t = ap.add_mutually_exclusive_group()
     t.add_argument("--account")
     t.add_argument("--entity")
+    t.add_argument("--all-current-accounts", action="store_true",
+                   help="one explicit ACCOUNT grant per currently active account (no future accounts)")
     ap.add_argument("--include-future-accounts", action="store_true",
                     help="entity grant also covers accounts imported later (default: no)")
     ap.add_argument("--by")
@@ -86,9 +91,34 @@ def main(argv=None):
         for r in cur.fetchall():
             print(" | ".join("" if v is None else str(v) for v in r))
         return 0
-    if not (a.user or a.user_id) or not (a.account or a.entity) or not a.by:
-        ap.error("--user/--user-id, --account/--entity and --by are required")
+    if a.verify:
+        import bank_chat
+        cur.execute("SELECT id, role, is_active FROM app_users ORDER BY id")
+        for uid_, role, active in cur.fetchall():
+            n = bank_chat._query("SELECT count(*) AS n FROM v_bank_accounts_llm", user_id=uid_)[0]["n"]
+            print(f"user {uid_} | {role} | active={active} | visible bank accounts={n}")
+        return 0
+    if not (a.user or a.user_id) or not (a.account or a.entity or a.all_current_accounts) or not a.by:
+        ap.error("--user/--user-id, --account/--entity/--all-current-accounts and --by are required")
     uid = _user_id(cur, a.user, a.user_id)
+    if a.all_current_accounts:
+        if a.include_future_accounts:
+            ap.error("--all-current-accounts grants existing accounts only")
+        cur.execute("SELECT id FROM bank_accounts WHERE active ORDER BY id")
+        n = 0
+        for (acct_id,) in cur.fetchall():
+            if a.grant:
+                cur.execute("""INSERT INTO bank_chat_access (user_id, bank_account_id, granted_by, note)
+                               VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                            (uid, acct_id, a.by, a.note))
+            else:
+                cur.execute("""UPDATE bank_chat_access SET revoked_at = now()
+                                WHERE user_id = %s AND bank_account_id = %s AND revoked_at IS NULL""",
+                            (uid, acct_id))
+            n += cur.rowcount
+        conn.commit()
+        print(f"{'granted' if a.grant else 'revoked'}: {n}")
+        return 0
     acct, ent = _target(cur, a.account, a.entity)
     if a.grant:
         if a.include_future_accounts and not ent:

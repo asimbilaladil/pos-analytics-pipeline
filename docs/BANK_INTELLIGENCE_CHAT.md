@@ -107,9 +107,8 @@ boundary.** It is protected as follows:
 **Residual (accepted, documented):**
 - The asking user can still read their own past bank answers after a revoke.
 - Text pasted or imported by a user is outside this control.
-- Descriptions keep payee and person names (for example payroll or ACH
-  originators). Account references, long digit runs and SSN-shaped numbers are
-  masked.
+- Descriptions: see "Redaction" (migration 71). Third-party text is redacted
+  unless the payee is on the owner-approved business list.
 
 ## Tools
 
@@ -342,3 +341,121 @@ volume. Times include connection setup:
 - **No store mapping:** accounts are not mapped to restaurants, because no verified mapping exists.
 - **Statement data only:** there is no live balance, so figures run to the latest imported statement.
 - **Grants are operational:** someone must decide and record who sees which accounts.
+
+
+## Redaction (migration 71)
+
+`v_bank_transactions_llm.description`, the only free text any tool returns, is computed in PostgreSQL:
+
+| Description source | What the model receives |
+|---|---|
+| Bank/parser-generated: bank fees, fee refunds, interest, transfers between company accounts, cheques, teller deposits | The text, with account references (`xxxxx1234`, any case) and SSN-shaped numbers masked. Long digit runs were masked at import. |
+| Third party (ACH/card originators, wires, loan payments, returned items, uncategorised) | `[payee redacted]`, unless it starts with a prefix in `bank_payee_allowlist` (owner-approved business names; plain upper-case text, no wildcards) |
+
+- **Production today:** about 11,300 of 13,850 lines are third-party text, from roughly 179 distinct originator prefixes. With an empty allowlist, all of them are redacted; the model still sees date, amount, direction, bank type code and account.
+- **Search:** `search_bank_transactions.description_contains` searches the **redacted** description only. No object readable by `laynes_bank_ro` contains raw third-party text (tested as the role), so a redacted payee cannot be found, counted or probed by name; there is no inference channel. Allowlisted business payees and bank-generated text remain searchable. No privileged (SECURITY DEFINER) function is involved; deployment verifies that none is executable by the bank role.
+- **Limits, stated plainly:**
+  - An allowlisted prefix can still be followed by a person's name in the rest of the line, so review prefixes with that in mind.
+  - Legal entity and DBA names (company names) are shown.
+  - The redaction is conservative, not an anonymisation guarantee.
+- **Originals untouched:** the bank tables and `bank_transaction_source_text` are never altered.
+
+## Retention (90 days)
+
+`bank_chat_retention.py`, run daily by `systemd/bank-chat-retention.{service,timer}` (not installed until approved):
+
+- **Scope:** any conversation that ever ran a bank tool. That is `chat_conversations.contains_bank_data`, written before the answer is stored, or a `bank_tool` step in `chat_query_log`.
+- **Clock:** each **message's own `created_at`**. Every message, user or assistant, in a bank-bearing conversation is deleted once older than 90 days, however recently the conversation was used.
+- **Logs and jobs:** the matching `chat_query_log` and `chat_jobs` rows lose all text (question, SQL, errors, tool arguments). Metadata and the `bank_tool` marker are kept.
+- **Titles:** a conversation older than 90 days loses its title, which was taken from the first question.
+- **Legal hold:** `bank_chat_retention.py --hold <conversation id>` (stored in `chat_conversations.legal_hold`) exempts a conversation until `--release`.
+- **Bank records:** bank statements, transactions, PDFs and accounting records are never touched.
+- **Safety and audit:** a dry-run is the default, and `--apply` requires `--authorized`. Each applied run writes a counts-only row to `bank_chat_retention_runs`.
+- **Bypass paths, all closed:**
+  - export is blocked for bank conversations;
+  - other admins see answers withheld;
+  - the legacy Streamlit app refuses to show/continue/export them, and the runbook disables it;
+  - MCP has no bank tools;
+  - the browser stores only an unacknowledged question for at most 24 h, never answers.
+- **Not covered by this job:**
+  - **Database backups:** 7 daily plus 4 weekly, so deleted content can survive up to about 5 weeks in backups.
+  - **Anthropic:** retains API inputs and outputs for up to 30 days on its side (below).
+
+## Anthropic (Claude) terms, reviewed 2026-12-02 from Anthropic's public pages
+
+| Topic | What the public pages say |
+|---|---|
+| DPA | Anthropic's DPA (with EU SCCs, UK and Swiss addenda) is incorporated in the **Commercial Terms of Service**: accepting the Commercial Terms accepts the DPA. Anthropic acts as processor for commercial API customers. |
+| Training | Commercial API data is not used for training unless the customer opts into the Development Partner Program. |
+| Retention | API inputs and outputs are deleted within 30 days, except for Usage Policy enforcement, legal requirements or a separately approved zero-data-retention (ZDR) arrangement. |
+| Model restrictions | "Covered models" (Mythos/Fable families) have a 30-day minimum retention with automated safety review, and ZDR is restricted for them. The chat's Claude models (`claude-sonnet-5` default, `claude-opus-5`, `claude-haiku-4-5`) are not on that list; re-check before adding a model. |
+| Not verifiable from here | Which terms the organisation's API account actually accepted, whether a signed DPA or ZDR exists, the data residency of processing, and whether the account is in the Development Partner Program. These are **owner confirmations**. |
+
+OpenAI stays **unapproved** for bank data: `BANK_CHAT_PROVIDERS` must contain only `anthropic`, and bank conversations cannot switch to OpenAI (HTTP 409).
+
+## Release procedure for PR #58 (after independent review and merge; prepared, not executed)
+
+1. **Verify the merge.**
+   - The merge SHA on `sidebar-redesign` is the one approved.
+   - Its tree equals the reviewed PR head.
+   - `git diff --name-only 1543af6 <merge>` lists only this PR's files.
+2. **Preflight.**
+   - Monitor shows backup freshness and restore OK, and disk OK.
+   - PostgreSQL, `laynes-api`, `laynes-mcp`, nginx and the frontend are healthy.
+   - No chat job is queued or running.
+   - `bank_statements` = 213 and `bank_transactions` = 13,850.
+   - Migration 71 objects are absent.
+3. **Rollback snapshot.** Create `/root/deploy-backups/<ts>-pr58/` and record in it:
+   - previous SHA and config checksums;
+   - the `/var/www` frontend tarball;
+   - bank, grant and run counts;
+   - `ROLLBACK.md`.
+4. **Deploy.** `git -C /root/pos-analytics-pipeline-release checkout --detach <merge>`. There are no frontend changes in this PR. Restart `laynes-api` only, with no chat job active.
+5. **Migrate.** Apply `migrations/71_bank_chat_redaction_retention.sql` as `laynes_user`, with `lock_timeout` 5s.
+6. **Verify as the REAL role**, using `/etc/laynes/bank-chat.env` and a temporary grant-free check:
+   - `SELECT description_search FROM v_bank_transactions_llm` fails with 42703;
+   - base tables and `bank_transaction_source_text` return 42501;
+   - with no user setting, every view returns 0 rows;
+   - no SECURITY DEFINER function is executable by `laynes_bank_ro`;
+   - `information_schema.role_table_grants` for the role lists exactly the eight views.
+7. **Bank data unchanged.** The 213 / 13,850 / 30 counts and `max(updated_at)` are unchanged.
+8. **Health.** The API answers (401 unauthenticated), the site returns 200, `/mcp/` returns 200, and the monitor shows no new failures. The R365, Revel and HME timers are untouched.
+9. **Still disabled.** No `BANK_CHAT_*` variable in the `laynes-api` process environment, and `bank_chat_access` is empty.
+10. **Prepare, but do not execute,** the grant commands and the retention unit install (next section).
+
+**Rollback:**
+- Check out `1543af6` and restart `laynes-api`.
+- As owner, re-create `v_bank_transactions_llm` from migration 70.
+- `DROP TABLE bank_payee_allowlist, bank_chat_retention_runs`.
+- `ALTER TABLE chat_conversations DROP COLUMN legal_hold`.
+
+Bank data is never touched.
+
+## Activation for all six users (after approval)
+
+1. **Apply migration 71** as `laynes_user`. It is additive and recreates one view.
+2. **Deploy the reviewed merge**, then rebuild the frontend if it changed. Only `laynes-api` restarts, with no active chat job.
+3. **Disable the legacy app:** `systemctl disable laynes-admin-chat` (already stopped).
+4. **Grant access** for each approved active user id:
+   ```
+   bank_chat_grants.py --grant --user-id <id> --all-current-accounts --by "<approver>"
+   ```
+   This creates explicit account grants for every currently active account: no entity grants and no future accounts. Accounts imported later need new grants.
+5. **Check grants:** `bank_chat_grants.py --verify`. Every approved user should show 30, and every other user 0.
+6. **(Optional) allowlist payees:** add owner-reviewed business payee prefixes to `bank_payee_allowlist`.
+7. **Retention:**
+   1. Install `bank-chat-retention.{service,timer}`.
+   2. Run `bank_chat_retention.py` (dry-run) and review the counts.
+   3. `systemctl enable --now bank-chat-retention.timer`.
+8. **Enable the feature.** Add a `laynes-api` drop-in:
+   ```
+   Environment=BANK_CHAT_ENABLED=1
+   Environment=BANK_CHAT_PROVIDERS=anthropic
+   ```
+   Then restart `laynes-api`.
+9. **Smoke-test:**
+   - one authorized user asks one bank question and checks the answer;
+   - a non-granted user gets no bank tools;
+   - a bank conversation switched to OpenAI gets 409;
+   - another admin's view withholds the answers.
+10. **Emergency disable:** remove the drop-in (or set `BANK_CHAT_ENABLED=0`) and restart `laynes-api`; bank tools disappear for everyone. Then, if needed: `bank_chat_grants.py --revoke --user-id <id> --all-current-accounts --by <name>`.

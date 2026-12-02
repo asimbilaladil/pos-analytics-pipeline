@@ -1,0 +1,11 @@
+[Unit]
+Description=Bank Intelligence chat retention (expire bank conversation content after 90 days)
+# NOT installed by default. Install only after the retention policy is approved
+# (docs/BANK_INTELLIGENCE_CHAT.md, "Retention").
+After=postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/pos-analytics-pipeline-release
+ExecStart=/root/pos-analytics-pipeline/venv/bin/python /root/pos-analytics-pipeline-release/bank_chat_retention.py --apply --authorized --days 90
+Nice=10

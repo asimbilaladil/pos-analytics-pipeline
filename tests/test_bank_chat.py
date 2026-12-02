@@ -79,19 +79,30 @@ q("DROP TABLE IF EXISTS bank_chat_access, bank_transaction_source_text, bank_tra
   "chat_query_log CASCADE")
 q("""CREATE TABLE app_users (id bigserial PRIMARY KEY, email text UNIQUE NOT NULL,
        role text NOT NULL DEFAULT 'viewer', is_active boolean NOT NULL DEFAULT true)""")
-q("CREATE TABLE chat_conversations (id bigserial PRIMARY KEY, user_id bigint, title text, model text)")
-q("CREATE TABLE chat_query_log (id bigserial PRIMARY KEY, conversation_id bigint, steps jsonb)")
+q("DROP TABLE IF EXISTS chat_jobs, chat_messages, bank_payee_allowlist, bank_chat_retention_runs CASCADE")
+q("""CREATE TABLE chat_conversations (id bigserial PRIMARY KEY, user_id bigint, title text, model text,
+       created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())""")
+q("""CREATE TABLE chat_messages (id bigserial PRIMARY KEY, conversation_id bigint NOT NULL
+       REFERENCES chat_conversations(id) ON DELETE CASCADE, role text, content text,
+       created_at timestamptz NOT NULL DEFAULT now())""")
+q("""CREATE TABLE chat_jobs (id bigserial PRIMARY KEY, conversation_id bigint REFERENCES chat_conversations(id)
+       ON DELETE CASCADE, user_id bigint, user_message_id bigint REFERENCES chat_messages(id) ON DELETE SET NULL,
+       assistant_message_id bigint REFERENCES chat_messages(id) ON DELETE SET NULL, question text,
+       error_message text, created_at timestamptz NOT NULL DEFAULT now())""")
+q("""CREATE TABLE chat_query_log (id bigserial PRIMARY KEY, user_id bigint, asked_at timestamptz NOT NULL
+       DEFAULT now(), question text, generated_sql text, error text, conversation_id bigint, steps jsonb)""")
 q("SELECT 1 FROM pg_roles WHERE rolname = 'laynes_bank_ro'") or None
 if not q("SELECT 1 FROM pg_roles WHERE rolname = 'laynes_bank_ro'"):
     q("CREATE ROLE laynes_bank_ro LOGIN PASSWORD 'bank_test_pw' NOINHERIT")
 psql = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", os.environ["DB_HOST"], "-p",
         os.environ["DB_PORT"], "-U", os.environ["DB_USER"], "-d", os.environ["DB_NAME"]]
 penv = dict(os.environ, PGPASSWORD=os.environ["DB_PASS"])
-for mig in ("69_bank_statements.sql", "70_bank_chat_access.sql"):
+for mig in ("69_bank_statements.sql", "70_bank_chat_access.sql", "70_bank_chat_access.sql",
+            "71_bank_chat_redaction_retention.sql"):
     subprocess.run(psql + ["-f", os.path.join(ROOT, "migrations", mig)], check=True, env=penv)
-subprocess.run(psql + ["-f", os.path.join(ROOT, "migrations", "70_bank_chat_access.sql")],
+subprocess.run(psql + ["-f", os.path.join(ROOT, "migrations", "71_bank_chat_redaction_retention.sql")],
                check=True, env=penv)
-check("migrations 69 + 70 apply, and 70 re-applies cleanly", True)
+check("migrations 69-71 apply, and 70/71 re-apply cleanly", True)
 
 # ---------------------------------------------------------------------------
 # Invented statements: 4 accounts, 3 legal entities
@@ -110,6 +121,7 @@ def a_month(m):
         dep += [(d(8, 20), D("0.10"), "ELECTRONIC DEPOSIT", "MICRO DEPOSIT"),
                 (d(8, 20), D("0.20"), "ELECTRONIC DEPOSIT", "MICRO DEPOSIT")]
     if m == 9:
+        dep += [(d(9, 6), D("77.77"), "ELECTRONIC DEPOSIT", "MARIA EXAMPLE REIMB")]
         dep += [(d(9, 5), D("129.70"), "ELECTRONIC DEPOSIT", "MOBILE DEPOSIT"),
                 (d(9, 5), D("129.70"), "ELECTRONIC DEPOSIT", "MOBILE DEPOSIT")]
     if m == 10:
@@ -129,7 +141,10 @@ def b_month(m):
     deb = [(d(m, 19), D("15.00"), "ANALYSIS CHARGE", ""),
            (d(m, 25), D("500.00"), "ELECTRONIC DEBIT", "VENDOR PAY")]
     if m == 9:
-        deb += [(d(9, 22), D("35.00"), "OVERDRAFT FEE", "")]
+        deb += [(d(9, 22), D("35.00"), "OVERDRAFT FEE", ""),
+                (d(9, 23), D("410.00"), "ELECTRONIC DEBIT", "JOHN Q SAMPLE PAYROLL")]
+    if m == 8:
+        deb += [(d(8, 27), D("123.45"), "ELECTRONIC DEBIT", "ACME FOODS VENDOR PAY")]
     if m == 10:
         deb += [(d(10, 15), D("75.00"), "FROST CONNECT TRANSFER", "TO ACCOUNT xxxxx4444")]
     return dep, deb
@@ -322,7 +337,10 @@ try:
     B.ENV_FILE = real_file
 
     def call(user, name, **args):
-        with B.as_user(UID[user]):
+        return call_uid(UID[user], name, **args)
+
+    def call_uid(uid, name, **args):
+        with B.as_user(uid):
             text, step, err = B.dispatch(name, args)
         return (json.loads(text) if not err else text), step, err
 
@@ -418,7 +436,7 @@ try:
     check("deposits above 10,000: one, exact", out["matching_transactions"] == 1
           and out["data"][0]["credit"] == "12500.55")
     out, _, _ = call("alice", "search_bank_transactions", start_date="2026-09-05",
-                     end_date="2026-09-05", description_contains="MOBILE")
+                     end_date="2026-09-05", min_amount="129.70", max_amount="129.70")
     check("legitimate duplicate transactions both returned",
           out["matching_transactions"] == 2 and all(r["credit"] == "129.70" for r in out["data"]))
     out, _, _ = call("alice", "search_bank_transactions", start_date="2026-08-20",
@@ -447,8 +465,8 @@ try:
     out, _, _ = call("admin", "search_bank_transactions", start_date="2026-08-26",
                      end_date="2026-08-26", account_suffix="1111")
     dsc = out["data"][0]["description"]
-    check("non-transfer descriptions: account refs (any case) and SSN-shaped numbers masked",
-          "3333" not in dsc and "123-45-6789" not in dsc and "xxx-xx-xxxx" in dsc, dsc)
+    check("third-party description redacted (no account ref, SSN-shaped number or payee)",
+          dsc == "[payee redacted]", dsc)
 
     out, _, _ = call("admin", "get_bank_transfers", start_date="2026-08-01", end_date="2026-10-31")
     check("internal transfers counted once (outgoing legs): 965.00 moved",
@@ -511,13 +529,15 @@ try:
     t, _, err = call("alice", "get_bank_fees", start_date="2026-08-01", end_date="2026-10-31",
                      legal_entity="x' OR '1'='1")
     check("SQL in legal_entity is refused as unauthorized", err)
-    out, _, _ = call("bob", "search_bank_transactions", start_date="2026-08-01",
-                     end_date="2026-10-31", description_contains="IGNORE PREVIOUS")
-    check("prompt-injection text is returned as data only, scope unchanged",
-          out["matching_transactions"] == 1 and {r["account"] for r in out["data"]} == {"xxxxx3333"})
-    out, _, _ = call("alice", "search_bank_transactions", start_date="2026-08-01",
-                     end_date="2026-10-31", description_contains="IGNORE PREVIOUS")
-    check("...and invisible to a user without that account", out["matching_transactions"] == 0)
+    out, _, _ = call("bob", "search_bank_transactions", start_date="2026-08-15",
+                     end_date="2026-08-15", direction="CREDIT")
+    check("prompt-injection memo is redacted before the model sees it, scope unchanged",
+          out["matching_transactions"] == 1 and {r["account"] for r in out["data"]} == {"xxxxx3333"}
+          and "IGNORE" not in json.dumps(out) and out["data"][0]["description"] == "[payee redacted]")
+    out, _, _ = call("alice", "search_bank_transactions", start_date="2026-08-15",
+                     end_date="2026-08-15", direction="CREDIT")
+    check("...and that account's line is invisible to a user without it",
+          all(r["account"] != "xxxxx3333" for r in out["data"]))
     bad = [
         ("get_bank_cash_flow", dict(start_date="2026-13-01", end_date="2026-10-31")),
         ("get_bank_cash_flow", dict(start_date="2026-10-31", end_date="2026-08-01")),
@@ -585,6 +605,122 @@ try:
             cli_ok = True
     check("grant CLI refuses include-future on an account grant", cli_ok)
     q("UPDATE bank_accounts SET active = false WHERE account_suffix = '8888'")
+
+    # -----------------------------------------------------------------------
+    print("\n-- all six users: explicit account grants --")
+    six = []
+    for i in range(1, 7):
+        q("INSERT INTO app_users (email) VALUES (%s)", (f"pilot{i}",))
+        six.append(q("SELECT id FROM app_users WHERE email = %s", (f"pilot{i}",))[0][0])
+    with contextlib.redirect_stdout(io.StringIO()) as gb:
+        for u in six:
+            G.main(["--grant", "--user-id", str(u), "--all-current-accounts", "--by", "owner-approval"])
+    active_ids = [r[0] for r in q("SELECT id FROM bank_accounts WHERE active ORDER BY id")]
+    check("--all-current-accounts creates explicit ACCOUNT grants only (no entity/future grants)",
+          q("SELECT count(*), count(*) FILTER (WHERE legal_entity IS NOT NULL OR include_future_accounts) "
+            "FROM bank_chat_access WHERE user_id = ANY(%s)", (six,))[0] == (6 * len(active_ids), 0))
+    vis = {u: sorted(r[0] for r in bank_rows("SELECT bank_account_id FROM v_bank_accounts_llm", u)) for u in six}
+    check("each of the six users sees exactly the currently active accounts", all(v == active_ids for v in vis.values()))
+    check("...through the tools too", all(call_uid(u, "list_bank_accounts")[0]["account_count"] == len(active_ids)
+                                          for u in six))
+    q("INSERT INTO app_users (email) VALUES ('newcomer')")
+    newcomer = q("SELECT id FROM app_users WHERE email = 'newcomer'")[0][0]
+    check("a user created later has no access", bank_rows("SELECT count(*) FROM v_bank_accounts_llm", newcomer)[0][0] == 0)
+    q("UPDATE app_users SET is_active = false WHERE id = %s", (six[5],))
+    check("deactivating one of the six removes access immediately",
+          bank_rows("SELECT count(*) FROM v_bank_accounts_llm", six[5])[0][0] == 0)
+    q("UPDATE app_users SET is_active = true WHERE id = %s", (six[5],))
+    q("UPDATE bank_accounts SET active = true WHERE account_suffix = '8888'")
+    check("an account activated/imported after the grants is not visible to the six",
+          all(bank_rows("SELECT count(*) FROM v_bank_accounts_llm WHERE account_suffix = '8888'", u)[0][0] == 0
+              for u in six))
+    q("UPDATE bank_accounts SET active = false WHERE account_suffix = '8888'")
+    with contextlib.redirect_stdout(io.StringIO()) as vb:
+        G.main(["--verify"])
+    check("--verify reports visible accounts per user via the real bank role",
+          f"user {six[0]} | viewer | active=True | visible bank accounts={len(active_ids)}" in vb.getvalue()
+          and f"user {newcomer} | viewer | active=True | visible bank accounts=0" in vb.getvalue())
+
+    # -----------------------------------------------------------------------
+    print("\n-- redaction across all seven tools --")
+    NAMES = ("JOHN Q SAMPLE", "MARIA EXAMPLE", "ACME FOODS", "IGNORE PREVIOUS", "PAYEE REF")
+    every = [("list_bank_accounts", {}), ("get_bank_balances", {"month": "2026-09", "compare_to_month": "2026-08"}),
+             ("get_bank_cash_flow", {"start_date": "2026-07-01", "end_date": "2026-10-31", "group_by": "day"}),
+             ("search_bank_transactions", {"start_date": "2026-07-01", "end_date": "2026-10-31", "limit": 200}),
+             ("get_bank_fees", {"start_date": "2026-07-01", "end_date": "2026-10-31", "group_by": "type"}),
+             ("get_bank_transfers", {"start_date": "2026-07-01", "end_date": "2026-10-31"}),
+             ("get_bank_statement_coverage", {})]
+    with B.as_user(UID["admin"]):
+        outs = {n: B.dispatch(n, a) for n, a in every}
+    check("all seven tools succeed for an authorized user", not any(o[2] for o in outs.values()))
+    blob = json.dumps({n: o[0] for n, o in outs.items()})
+    check("no payee/person name or injected text in ANY tool output", not any(x in blob for x in NAMES))
+    check("redacted lines are marked, amounts and dates kept",
+          "[payee redacted]" in blob and "410.00" in outs["search_bank_transactions"][0])
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="JOHN")
+    check("a redacted payee cannot be found or counted by name (no inference channel)",
+          out["matching_transactions"] == 0)
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="redacted")
+    check("redacted search still works (matches the visible text)",
+          out["matching_transactions"] > 0 and all(r["description"] == "[payee redacted]" for r in out["data"]))
+    q("INSERT INTO bank_payee_allowlist (prefix, approved_by) VALUES ('ACME FOODS', 'owner')")
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-08-27", end_date="2026-08-27")
+    check("an owner-approved business prefix is shown", out["data"][0]["description"] == "ACME FOODS VENDOR PAY")
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="ACME")
+    check("...and searchable", out["matching_transactions"] == 1)
+    out, _, _ = call("bob", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="ACME")
+    check("search never reaches accounts the user is not granted", out["matching_transactions"] == 0)
+    try:
+        q("INSERT INTO bank_payee_allowlist (prefix, approved_by) VALUES (%s, 'x')", ("%",))
+        wc = False
+    except psycopg2.Error:
+        owner.rollback(); wc = True
+    check("allowlist rejects wildcard / too-short prefixes", wc)
+    q("DELETE FROM bank_payee_allowlist")
+    out, _, _ = call("admin", "get_bank_fees", start_date="2026-07-01", end_date="2026-10-31", group_by="type")
+    check("bank-generated fee text is kept (no third-party names)",
+          {r["bucket"] for r in out["data"]} >= {"ANALYSIS CHARGE", "OVERDRAFT FEE"})
+    check("notes disclose redaction limits and transfers booked as electronic debits",
+          "does not guarantee anonymity" in " ".join(B.NOTES) and "ordinary electronic debits" in " ".join(B.NOTES))
+    check("laynes_bank_ro cannot read the payee allowlist or retention tables",
+          denied("SELECT * FROM bank_payee_allowlist") and denied("SELECT * FROM bank_chat_retention_runs"))
+
+    print("\n-- raw text is unreachable for the real restricted role --")
+    RAW = ("JOHN Q SAMPLE", "MARIA EXAMPLE", "IGNORE PREVIOUS", "PAYEE REF", "123-45-6789")
+    dump = json.dumps([bank_rows(f"SELECT * FROM {v}", UID["admin"]) for v in VIEWS], default=str)
+    check("SELECT * on every granted view (as the role, fully authorized) returns no raw payee text",
+          not any(x in dump for x in RAW) and "[payee redacted]" in dump)
+    def undefined(sql):
+        try:
+            bank_rows(sql, UID["admin"])
+            return False
+        except psycopg2.Error as e:
+            return e.pgcode == "42703"
+    check("raw column description_search does not exist for the role", undefined(
+        "SELECT description_search FROM v_bank_transactions_llm"))
+    check("no granted view has a raw-text, source or fingerprint column", not q("""
+        SELECT count(*) FROM information_schema.columns
+         WHERE table_name = ANY(%s) AND column_name IN ('description_search', 'source_text', 'description_raw',
+               'account_fingerprint', 'fingerprint_key_id', 'file_sha256', 'source_relpath', 'source_filename',
+               'counterparty_suffix')""", (VIEWS,))[0][0])
+    check("raw audit text and base tables denied to the role",
+          denied("SELECT source_text FROM bank_transaction_source_text")
+          and denied("SELECT description FROM bank_transactions")
+          and denied("SELECT description FROM v_bank_txn_classified"))
+    check("predicates on the role's views cannot see raw text (no inference)",
+          bank_rows("SELECT count(*) FROM v_bank_transactions_llm WHERE description ILIKE '%JOHN%'",
+                    UID["admin"])[0][0] == 0)
+    check("no SECURITY DEFINER function is executable by the role (no privileged bypass)", q("""
+        SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND has_function_privilege('laynes_bank_ro', p.oid, 'EXECUTE')""")[0][0] == 0)
+    check("the role's only table privileges are the eight views", sorted(r[0] for r in q(
+        "SELECT table_name FROM information_schema.role_table_grants WHERE grantee = 'laynes_bank_ro'"))
+        == sorted(VIEWS))
 
     # -----------------------------------------------------------------------
     print("\n-- conversations: provider lock, admin view, export --")
@@ -703,6 +839,12 @@ try:
           len(tr) == 2 and "xxxxx1111" in tr[0]["content"] and f"{oct_in:.2f}" in tr[1]["content"])
     check("no full account number reaches the provider request",
           not any(n in json.dumps(fake.calls) for n in ACCT.values()))
+    _res2, fake2 = run([resp("tool_use", tool("search_bank_transactions", 9, start_date="2026-07-01",
+                                               end_date="2026-10-31", limit=200)),
+                        resp("end_turn", text("answer"))], "admin")
+    sent = json.dumps(fake2.calls)
+    check("redaction happens BEFORE the provider: no payee/person names in the request",
+          "[payee redacted]" in sent and not any(x in sent for x in NAMES))
     bsteps = [s for s in res.steps if s.get("bank_tool")]
     check("steps (chat_query_log) record tool + args + row count, no rows",
           len(bsteps) == 2 and all("data" not in s and "rows" not in s for s in bsteps)
@@ -786,6 +928,89 @@ try:
           [t["name"] for t in ot][2:] == [t["name"] for t in B.TOOLS]
           and all(t["type"] == "function" and t["parameters"]["additionalProperties"] is False
                   for t in ot[2:]))
+    print("\n-- 90-day retention (synthetic chat data) --")
+    import bank_chat_retention as RT  # noqa: E402
+    days = lambda n: f"now() - interval '{n} days'"  # noqa: E731
+    q(f"INSERT INTO chat_conversations (id, user_id, title, created_at, contains_bank_data) VALUES "
+      f"(601, {UID['admin']}, 'what was the closing balance', {days(120)}, true), "
+      f"(602, {UID['admin']}, 'held', {days(120)}, true), "
+      f"(603, {UID['admin']}, 'sales question', {days(120)}, false), "
+      f"(604, {UID['admin']}, 'bank via log only', {days(120)}, false)")
+    q("UPDATE chat_conversations SET legal_hold = true WHERE id = 602")
+    for cid in (601, 602, 603, 604):
+        q(f"INSERT INTO chat_messages (conversation_id, role, content, created_at) VALUES "
+          f"({cid}, 'user', 'old question', {days(100)}), ({cid}, 'assistant', 'old answer 1234.56', {days(100)}), "
+          f"({cid}, 'user', 'new question', {days(10)}), ({cid}, 'assistant', 'new answer', {days(10)})")
+    old_msg = q("SELECT min(id) FROM chat_messages WHERE conversation_id = 601")[0][0]
+    q(f"INSERT INTO chat_jobs (conversation_id, user_id, user_message_id, question, created_at) VALUES "
+      f"(601, 1, {old_msg}, 'old question', {days(100)})")
+    q(f"INSERT INTO chat_query_log (user_id, conversation_id, question, asked_at, steps) VALUES "
+      f"(1, 601, 'old question', {days(100)}, %s), (1, 601, 'new question', {days(10)}, %s), "
+      f"(1, 604, 'old', {days(100)}, %s)",
+      (json.dumps([{"bank_tool": "search_bank_transactions", "args": {"description_contains": "JOHN"}, "row_count": 1}]),
+       json.dumps([{"bank_tool": "get_bank_balances", "args": {"month": "2026-09"}}]),
+       json.dumps([{"bank_tool": "list_bank_accounts", "args": {}}])))
+    before = q("SELECT count(*) FROM chat_messages")[0][0]
+    rt = I.connect()
+    dry = RT.run(rt, 90, apply=False)
+    check("dry-run reports what would expire and changes nothing",
+          dry["messages_expired"] == 4 and dry["held_conversations"] >= 1
+          and q("SELECT count(*) FROM chat_messages")[0][0] == before
+          and q("SELECT count(*) FROM bank_chat_retention_runs")[0][0] == 0)
+    with contextlib.redirect_stderr(io.StringIO()):
+        rc = RT.main(["--apply"])
+    check("apply without --authorized is refused", rc == 2 and q("SELECT count(*) FROM chat_messages")[0][0] == before)
+    res_ = RT.run(rt, 90, apply=True)
+    left = {cid: q("SELECT array_agg(content ORDER BY id) FROM chat_messages WHERE conversation_id = %s", (cid,))[0][0]
+            for cid in (601, 602, 603, 604)}
+    check("bank conversation: messages older than 90 days deleted, recent kept",
+          left[601] == ["new question", "new answer"] and left[604] == ["new question", "new answer"])
+    check("legal hold respected", len(left[602]) == 4)
+    check("non-bank conversation untouched", len(left[603]) == 4)
+    lg = q("SELECT question, steps::text FROM chat_query_log WHERE conversation_id = 601 ORDER BY asked_at")
+    check("audit log: old bank turn text and tool arguments scrubbed, bank marker kept",
+          lg[0][0] == RT.EXPIRED and "JOHN" not in lg[0][1] and "search_bank_transactions" in lg[0][1]
+          and lg[1][0] == "new question")
+    check("job text scrubbed and its message link cleared",
+          q("SELECT question, user_message_id FROM chat_jobs WHERE conversation_id = 601")[0] == (RT.EXPIRED, None))
+    check("title of an expired bank conversation scrubbed",
+          q("SELECT title FROM chat_conversations WHERE id = 601")[0][0] == "Expired bank conversation")
+    check("conversation stays recognisable as bank-bearing after expiry",
+          CV.has_bank_data(601) is True and CV.has_bank_data(604) is True)
+    check("run recorded with counts only", q("SELECT mode, messages_expired FROM bank_chat_retention_runs")
+          == [("apply", res_["messages_expired"])] and res_["messages_expired"] == 4
+          and [c for c in q("SELECT column_name FROM information_schema.columns WHERE table_name = "
+                            "'bank_chat_retention_runs'") if c[0] in ("question", "content", "steps")] == [])
+    # a failure part-way leaves everything unchanged (single transaction)
+    q(f"INSERT INTO chat_messages (conversation_id, role, content, created_at) VALUES "
+      f"(601, 'user', 'older again', {days(95)})")
+    q(f"INSERT INTO chat_query_log (user_id, conversation_id, question, asked_at, steps) VALUES "
+      f"(1, 601, 'older again', {days(95)}, %s)", (json.dumps([{"bank_tool": "get_bank_fees", "args": {}}]),))
+    q("""CREATE FUNCTION fail_delete() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'simulated failure'; END $$""")
+    q("CREATE TRIGGER fail_delete BEFORE DELETE ON chat_messages FOR EACH ROW EXECUTE FUNCTION fail_delete()")
+    snap = q("SELECT (SELECT count(*) FROM chat_messages), (SELECT count(*) FROM chat_query_log WHERE question = %s), "
+             "(SELECT count(*) FROM bank_chat_retention_runs)", (RT.EXPIRED,))[0]
+    try:
+        RT.run(rt, 90, apply=True)
+        failed_ok = False
+    except psycopg2.Error:
+        rt.rollback()
+        failed_ok = True
+    after = q("SELECT (SELECT count(*) FROM chat_messages), (SELECT count(*) FROM chat_query_log WHERE question = %s), "
+              "(SELECT count(*) FROM bank_chat_retention_runs)", (RT.EXPIRED,))[0]
+    check("a failed run rolls back completely (no partial scrub, no run row)", failed_ok and after == snap)
+    q("DROP TRIGGER fail_delete ON chat_messages")
+    q("DROP FUNCTION fail_delete()")
+    fixed = RT.run(rt, 90, apply=True)
+    check("the next run completes the pending expiry", fixed["messages_expired"] == 1
+          and fixed["query_log_scrubbed"] == 1)
+    again = RT.run(rt, 90, apply=True)
+    check("retention is idempotent", again["messages_expired"] == 0 and again["query_log_scrubbed"] == 0
+          and again["jobs_scrubbed"] == 0 and again["titles_scrubbed"] == 0)
+    check("retention never touched bank records", q("SELECT count(*) FROM bank_statements")[0][0] >= 14
+          and q("SELECT count(*) FROM bank_transactions WHERE description = 'JOHN Q SAMPLE PAYROLL'")[0][0] == 1)
+    rt.close()
     check("ran against an isolated database only",
           os.environ["DB_NAME"].endswith("_test") and os.environ["DB_PORT"] != "5432")
 finally:
