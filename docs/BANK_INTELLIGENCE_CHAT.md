@@ -353,7 +353,7 @@ volume. Times include connection setup:
 | Third party (ACH/card originators, wires, loan payments, returned items, uncategorised) | `[payee redacted]`, unless it starts with a prefix in `bank_payee_allowlist` (owner-approved business names; plain upper-case text, no wildcards) |
 
 - **Production today:** about 11,300 of 13,850 lines are third-party text, from roughly 179 distinct originator prefixes. With an empty allowlist, all of them are redacted; the model still sees date, amount, direction, bank type code and account.
-- **Search:** `search_bank_transactions.description_contains` filters on the raw text in the database but returns only the redacted description. A name the user types can therefore match; the match count is the only signal.
+- **Search:** `search_bank_transactions.description_contains` searches the **redacted** description only. No object readable by `laynes_bank_ro` contains raw third-party text (tested as the role), so a redacted payee cannot be found, counted or probed by name; there is no inference channel. Allowlisted business payees and bank-generated text remain searchable. No privileged (SECURITY DEFINER) function is involved; deployment verifies that none is executable by the bank role.
 - **Limits, stated plainly:**
   - An allowlisted prefix can still be followed by a person's name in the rest of the line, so review prefixes with that in mind.
   - Legal entity and DBA names (company names) are shown.

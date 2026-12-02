@@ -4,11 +4,28 @@
 --
 -- Apply as the table owner (laynes_user) after migration 70. Additive: a new
 -- allowlist table, a new retention-audit table, one column on
--- chat_conversations, and v_bank_transactions_llm re-created with the same
--- columns (description now redacted) plus description_search at the end.
+-- chat_conversations, and v_bank_transactions_llm re-created with EXACTLY the
+-- same columns as migration 70 (description now redacted).
 -- Imported bank data (migration 69) is not touched.
+--
+-- SECURITY: no object readable by laynes_bank_ro carries unredacted
+-- third-party text. Text search runs against the REDACTED description only
+-- (bank_chat.search_bank_transactions), so a redacted payee cannot be found or
+-- probed by name; an owner-approved business prefix is visible and searchable.
 
 BEGIN;
+
+-- An earlier draft of this file appended a raw `description_search` column to
+-- v_bank_transactions_llm. CREATE OR REPLACE cannot drop a column, so refuse
+-- loudly if that draft was ever applied (it never reached production).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+              WHERE table_name = 'v_bank_transactions_llm' AND column_name = 'description_search') THEN
+    RAISE EXCEPTION 'v_bank_transactions_llm has a raw description_search column from a draft of '
+                    'migration 71: drop the v_bank_*_llm views, re-apply migration 70, then this file';
+  END IF;
+END $$;
 
 -- ---------------------------------------------------------------------------
 -- 1. Redaction
@@ -34,8 +51,7 @@ COMMENT ON TABLE bank_payee_allowlist IS
   'Everything else from a third party is redacted. Owner-only.';
 
 -- Same column list and order as migration 70 (CREATE OR REPLACE requirement);
--- description is now the REDACTED text; description_search (raw, for the
--- parameterised text filter only) is appended and is never selected by a tool.
+-- description is now the REDACTED text. No raw text column exists here.
 CREATE OR REPLACE VIEW v_bank_transactions_llm WITH (security_barrier) AS
 WITH masked AS (
     SELECT c.*,
@@ -61,8 +77,7 @@ SELECT c.id AS transaction_id, 'S' || c.statement_id AS statement_ref,
          WHEN EXISTS (SELECT 1 FROM bank_payee_allowlist p
                        WHERE upper(c.description) LIKE p.prefix || '%') THEN c.desc_masked
          ELSE '[payee redacted]'
-       END AS description,
-       c.description AS description_search
+       END AS description
   FROM masked c
   JOIN v_bank_chat_scope sc ON sc.bank_account_id = c.bank_account_id;
 

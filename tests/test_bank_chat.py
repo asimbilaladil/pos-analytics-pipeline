@@ -436,7 +436,7 @@ try:
     check("deposits above 10,000: one, exact", out["matching_transactions"] == 1
           and out["data"][0]["credit"] == "12500.55")
     out, _, _ = call("alice", "search_bank_transactions", start_date="2026-09-05",
-                     end_date="2026-09-05", description_contains="MOBILE")
+                     end_date="2026-09-05", min_amount="129.70", max_amount="129.70")
     check("legitimate duplicate transactions both returned",
           out["matching_transactions"] == 2 and all(r["credit"] == "129.70" for r in out["data"]))
     out, _, _ = call("alice", "search_bank_transactions", start_date="2026-08-20",
@@ -529,13 +529,15 @@ try:
     t, _, err = call("alice", "get_bank_fees", start_date="2026-08-01", end_date="2026-10-31",
                      legal_entity="x' OR '1'='1")
     check("SQL in legal_entity is refused as unauthorized", err)
-    out, _, _ = call("bob", "search_bank_transactions", start_date="2026-08-01",
-                     end_date="2026-10-31", description_contains="IGNORE PREVIOUS")
-    check("prompt-injection text is returned as data only, scope unchanged",
-          out["matching_transactions"] == 1 and {r["account"] for r in out["data"]} == {"xxxxx3333"})
-    out, _, _ = call("alice", "search_bank_transactions", start_date="2026-08-01",
-                     end_date="2026-10-31", description_contains="IGNORE PREVIOUS")
-    check("...and invisible to a user without that account", out["matching_transactions"] == 0)
+    out, _, _ = call("bob", "search_bank_transactions", start_date="2026-08-15",
+                     end_date="2026-08-15", direction="CREDIT")
+    check("prompt-injection memo is redacted before the model sees it, scope unchanged",
+          out["matching_transactions"] == 1 and {r["account"] for r in out["data"]} == {"xxxxx3333"}
+          and "IGNORE" not in json.dumps(out) and out["data"][0]["description"] == "[payee redacted]")
+    out, _, _ = call("alice", "search_bank_transactions", start_date="2026-08-15",
+                     end_date="2026-08-15", direction="CREDIT")
+    check("...and that account's line is invisible to a user without it",
+          all(r["account"] != "xxxxx3333" for r in out["data"]))
     bad = [
         ("get_bank_cash_flow", dict(start_date="2026-13-01", end_date="2026-10-31")),
         ("get_bank_cash_flow", dict(start_date="2026-10-31", end_date="2026-08-01")),
@@ -655,13 +657,23 @@ try:
     check("no payee/person name or injected text in ANY tool output", not any(x in blob for x in NAMES))
     check("redacted lines are marked, amounts and dates kept",
           "[payee redacted]" in blob and "410.00" in outs["search_bank_transactions"][0])
-    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-09-23", end_date="2026-09-23",
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
                      description_contains="JOHN")
-    check("search by a typed name still matches (filtering on raw text) but returns it redacted",
-          out["matching_transactions"] == 1 and out["data"][0]["description"] == "[payee redacted]")
+    check("a redacted payee cannot be found or counted by name (no inference channel)",
+          out["matching_transactions"] == 0)
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="redacted")
+    check("redacted search still works (matches the visible text)",
+          out["matching_transactions"] > 0 and all(r["description"] == "[payee redacted]" for r in out["data"]))
     q("INSERT INTO bank_payee_allowlist (prefix, approved_by) VALUES ('ACME FOODS', 'owner')")
     out, _, _ = call("admin", "search_bank_transactions", start_date="2026-08-27", end_date="2026-08-27")
     check("an owner-approved business prefix is shown", out["data"][0]["description"] == "ACME FOODS VENDOR PAY")
+    out, _, _ = call("admin", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="ACME")
+    check("...and searchable", out["matching_transactions"] == 1)
+    out, _, _ = call("bob", "search_bank_transactions", start_date="2026-07-01", end_date="2026-10-31",
+                     description_contains="ACME")
+    check("search never reaches accounts the user is not granted", out["matching_transactions"] == 0)
     try:
         q("INSERT INTO bank_payee_allowlist (prefix, approved_by) VALUES (%s, 'x')", ("%",))
         wc = False
@@ -676,6 +688,39 @@ try:
           "does not guarantee anonymity" in " ".join(B.NOTES) and "ordinary electronic debits" in " ".join(B.NOTES))
     check("laynes_bank_ro cannot read the payee allowlist or retention tables",
           denied("SELECT * FROM bank_payee_allowlist") and denied("SELECT * FROM bank_chat_retention_runs"))
+
+    print("\n-- raw text is unreachable for the real restricted role --")
+    RAW = ("JOHN Q SAMPLE", "MARIA EXAMPLE", "IGNORE PREVIOUS", "PAYEE REF", "123-45-6789")
+    dump = json.dumps([bank_rows(f"SELECT * FROM {v}", UID["admin"]) for v in VIEWS], default=str)
+    check("SELECT * on every granted view (as the role, fully authorized) returns no raw payee text",
+          not any(x in dump for x in RAW) and "[payee redacted]" in dump)
+    def undefined(sql):
+        try:
+            bank_rows(sql, UID["admin"])
+            return False
+        except psycopg2.Error as e:
+            return e.pgcode == "42703"
+    check("raw column description_search does not exist for the role", undefined(
+        "SELECT description_search FROM v_bank_transactions_llm"))
+    check("no granted view has a raw-text, source or fingerprint column", not q("""
+        SELECT count(*) FROM information_schema.columns
+         WHERE table_name = ANY(%s) AND column_name IN ('description_search', 'source_text', 'description_raw',
+               'account_fingerprint', 'fingerprint_key_id', 'file_sha256', 'source_relpath', 'source_filename',
+               'counterparty_suffix')""", (VIEWS,))[0][0])
+    check("raw audit text and base tables denied to the role",
+          denied("SELECT source_text FROM bank_transaction_source_text")
+          and denied("SELECT description FROM bank_transactions")
+          and denied("SELECT description FROM v_bank_txn_classified"))
+    check("predicates on the role's views cannot see raw text (no inference)",
+          bank_rows("SELECT count(*) FROM v_bank_transactions_llm WHERE description ILIKE '%JOHN%'",
+                    UID["admin"])[0][0] == 0)
+    check("no SECURITY DEFINER function is executable by the role (no privileged bypass)", q("""
+        SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND has_function_privilege('laynes_bank_ro', p.oid, 'EXECUTE')""")[0][0] == 0)
+    check("the role's only table privileges are the eight views", sorted(r[0] for r in q(
+        "SELECT table_name FROM information_schema.role_table_grants WHERE grantee = 'laynes_bank_ro'"))
+        == sorted(VIEWS))
 
     # -----------------------------------------------------------------------
     print("\n-- conversations: provider lock, admin view, export --")
@@ -933,7 +978,33 @@ try:
     check("conversation stays recognisable as bank-bearing after expiry",
           CV.has_bank_data(601) is True and CV.has_bank_data(604) is True)
     check("run recorded with counts only", q("SELECT mode, messages_expired FROM bank_chat_retention_runs")
-          == [("apply", res_["messages_expired"])] and res_["messages_expired"] == 4)
+          == [("apply", res_["messages_expired"])] and res_["messages_expired"] == 4
+          and [c for c in q("SELECT column_name FROM information_schema.columns WHERE table_name = "
+                            "'bank_chat_retention_runs'") if c[0] in ("question", "content", "steps")] == [])
+    # a failure part-way leaves everything unchanged (single transaction)
+    q(f"INSERT INTO chat_messages (conversation_id, role, content, created_at) VALUES "
+      f"(601, 'user', 'older again', {days(95)})")
+    q(f"INSERT INTO chat_query_log (user_id, conversation_id, question, asked_at, steps) VALUES "
+      f"(1, 601, 'older again', {days(95)}, %s)", (json.dumps([{"bank_tool": "get_bank_fees", "args": {}}]),))
+    q("""CREATE FUNCTION fail_delete() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'simulated failure'; END $$""")
+    q("CREATE TRIGGER fail_delete BEFORE DELETE ON chat_messages FOR EACH ROW EXECUTE FUNCTION fail_delete()")
+    snap = q("SELECT (SELECT count(*) FROM chat_messages), (SELECT count(*) FROM chat_query_log WHERE question = %s), "
+             "(SELECT count(*) FROM bank_chat_retention_runs)", (RT.EXPIRED,))[0]
+    try:
+        RT.run(rt, 90, apply=True)
+        failed_ok = False
+    except psycopg2.Error:
+        rt.rollback()
+        failed_ok = True
+    after = q("SELECT (SELECT count(*) FROM chat_messages), (SELECT count(*) FROM chat_query_log WHERE question = %s), "
+              "(SELECT count(*) FROM bank_chat_retention_runs)", (RT.EXPIRED,))[0]
+    check("a failed run rolls back completely (no partial scrub, no run row)", failed_ok and after == snap)
+    q("DROP TRIGGER fail_delete ON chat_messages")
+    q("DROP FUNCTION fail_delete()")
+    fixed = RT.run(rt, 90, apply=True)
+    check("the next run completes the pending expiry", fixed["messages_expired"] == 1
+          and fixed["query_log_scrubbed"] == 1)
     again = RT.run(rt, 90, apply=True)
     check("retention is idempotent", again["messages_expired"] == 0 and again["query_log_scrubbed"] == 0
           and again["jobs_scrubbed"] == 0 and again["titles_scrubbed"] == 0)
