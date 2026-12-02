@@ -66,8 +66,10 @@ bank_chat_grants.py --list
 ```
 
 Grants are deny-by-default, **including for `super_admin`**. An entity grant
-covers accounts imported later for that entity. Revocation keeps the row for
-audit.
+covers only the accounts that exist when it is granted, unless
+`--include-future-accounts` is given; for the pilot, use account grants only.
+Revocation keeps the row for audit and takes effect on the very next tool call,
+even inside a turn that is already running (tested).
 
 The user id comes from the authenticated session and is bound around the chat
 job (`bank_chat.as_user`). No tool argument can name a user:
@@ -76,6 +78,37 @@ job (`bank_chat.as_user`). No tool argument can name a user:
   not exist, so the model cannot probe for account numbers.
 
 MCP requests run without a user context, so they **never** get bank tools.
+
+### Trust boundary
+
+PostgreSQL enforces "only the accounts granted to user N", but it takes N from
+a setting that the application sends. Anyone who holds the `laynes_bank_ro`
+password can therefore claim any user id. **That credential is the security
+boundary.** It is protected as follows:
+- it is read only from `/etc/laynes/bank-chat.env` (root, `0600`); environment
+  variables are ignored and a group- or world-readable file is refused;
+- it is never placed in the shared `.env`;
+- `pg_hba.conf` should allow `laynes_bank_ro` over the local socket (or
+  127.0.0.1) only;
+- the role has `NOINHERIT` and no `CREATE` anywhere, and is granted only the
+  eight views.
+
+### Where answers go after a tool runs
+
+| Path | Protection |
+|---|---|
+| Later turns replay the whole history to the provider | A conversation that ever ran a bank tool (`chat_query_log`) can continue **only** on an approved provider while the feature is on. Switching to another model gets HTTP 409. |
+| `/api/admin/conversations/{id}` (any `super_admin`) | Assistant answers in another user's bank conversation are withheld; the questions stay visible. |
+| `/api/conversations/{id}/export` | Bank conversations cannot be exported (HTTP 409). |
+| Rendered answer | Markdown never renders images, so a payload hidden in a transaction memo cannot make the browser call out with data. |
+| `chat_query_log` | Tool name, validated arguments and row count only, never result rows. |
+
+**Residual (accepted, documented):**
+- The asking user can still read their own past bank answers after a revoke.
+- Text pasted or imported by a user is outside this control.
+- Descriptions keep payee and person names (for example payroll or ACH
+  originators). Account references, long digit runs and SSN-shaped numbers are
+  masked.
 
 ## Tools
 
@@ -110,11 +143,25 @@ Every result carries these disclosures:
 Date-ranged results also list accounts with months missing in the range, and
 whether the range extends past the latest imported statement.
 
+**Two statements in one month:** only the latest statement per account counts
+towards a monthly balance. **Accounts with no VERIFIED statement** are reported
+in coverage and never contribute figures.
+
 **Internal transfers.** A `TRANSFER` (Frost Connect or account transfer) whose
 counterparty suffix uniquely matches a company account is internal. It is
 `INTERNAL_MATCHED` when the other leg exists in the imported data, otherwise
-`INTERNAL_UNMATCHED`. Other inter-company movements, such as ACH or wire between
-entities, are not identified; the tool notes say so.
+`INTERNAL_UNMATCHED`. The matching leg must come from a VERIFIED statement.
+Cash flow also reports `intercompany_transfers_*`, the part with a *different*
+legal entity, which is external from that entity's own point of view.
+
+Production data, read 2026-12-02: 724 outgoing and 745 incoming transfer legs,
+with 724 matched.
+- **8 incoming legs** come from an account with no statement for those months.
+- **13 incoming legs** were recorded by the sending account as ordinary
+  `ELECTRONIC DEBIT`s, 1–4 days earlier.
+
+Those 13 outgoing amounts therefore appear in `external_out`. The tool notes
+disclose this; inter-company ACH and wires are not identified either.
 
 The model receives `bank_chat.BANK_RULES` (only when the tools are offered). The rules cover:
 - balance vs. cash flow, and statement vs. live balance;
@@ -154,9 +201,11 @@ Where it is stored:
 - **`chat_query_log`** records the tool name, its arguments and a row count. It
   never stores result rows.
 
-Configured providers (production `laynes-api`):
-- **Claude (Anthropic API)**, the default.
-- **OpenAI:** `gpt-6-luna` and `gpt-6-astra` (drop-in `20-openai.conf`).
+Configured providers (production `laynes-api`, read 2026-12-02):
+- **Claude (Anthropic API)**, the default (`claude-sonnet-5`).
+- **OpenAI:** `gpt-6-luna` and `gpt-6-astra` (drop-in `20-openai.conf`). The
+  Responses API is called with `store=False`, but the provider's own abuse
+  monitoring and retention terms still apply.
 
 **Approval status: NOT obtained.** No record shows that bank data may be sent to
 either provider, or what retention terms apply.
@@ -171,7 +220,62 @@ So the feature ships **disabled**. To turn it on, the owner must do all of the f
 
 Without step 2, no provider gets bank data, even with the flag set.
 
-## Deployment (NOT part of this PR — needs separate approval)
+## Owner approval checklist (every item needs an explicit "yes")
+
+1. **Provider.** Which single provider may receive bank data for the pilot
+   (Claude is recommended as the default; OpenAI stays unapproved).
+2. **Provider terms.** That provider's data-processing agreement / commercial
+   terms, retention and zero-data-retention status have been reviewed for bank
+   data. Do not assume using a well-known provider satisfies this.
+3. **Disclosure scope.** The provider may receive masked account suffixes,
+   legal entity names, amounts, dates, bank type codes and descriptions,
+   including payee and person names. Or require names to be redacted first,
+   which is a follow-up change.
+4. **Pilot user.** The single administrator account, identified by app user id
+   (production has exactly one `super_admin`, id 1, to be confirmed).
+5. **Accounts.** The exact account suffixes that user may see (account grants,
+   no entity or future-account grants).
+6. **Stored answers.** Bank answers stay in that user's conversation history,
+   are withheld from other admins and are not exportable. Decide the retention
+   period.
+7. **Go-live.** Authorization to create the role, apply migration 70, deploy,
+   grant, and finally enable the flag for the approved provider.
+
+## Admin-only pilot runbook (each step only after approval)
+
+1. **Role (superuser).** Create the role with a random password stored only in
+   `/etc/laynes/bank-chat.env` (root `0600`), then restrict it in `pg_hba.conf`
+   to `local`/127.0.0.1 and reload PostgreSQL (`pg_ctl reload`, not a restart):
+
+   ```sql
+   CREATE ROLE laynes_bank_ro LOGIN PASSWORD '…' NOINHERIT;
+   ALTER ROLE laynes_bank_ro SET search_path = public;
+   REVOKE CREATE ON SCHEMA public FROM laynes_bank_ro;
+   ```
+2. **Schema.** Apply `migrations/70_bank_chat_access.sql` as `laynes_user`, then
+   verify:
+   - `laynes_ro`, `laynes_monitor` and PUBLIC have no privilege on any bank object;
+   - every view returns 0 rows without a user setting.
+3. **Code.** Merge the reviewed PR head and check out the release. The feature
+   stays **off**: there is no `BANK_CHAT_ENABLED`, so no restart is needed yet.
+4. **Grants.** For each approved account, run
+   `bank_chat_grants.py --grant --user-id <id> --account NNNN --by <approver>`,
+   then `--list`.
+5. **Enable.** After approval, add a `laynes-api` drop-in:
+   `Environment=BANK_CHAT_ENABLED=1`, `Environment=BANK_CHAT_PROVIDERS=anthropic`.
+   Restart `laynes-api` only, with no chat job active. Also rebuild and deploy
+   the frontend (the image fix).
+6. **Pilot checks (as the admin):**
+   - the ten pilot questions answer correctly;
+   - an unauthorized suffix is refused;
+   - switching the bank conversation to OpenAI gets 409;
+   - a viewer account gets no bank tools;
+   - the admin view of the conversation from another admin withholds answers.
+7. **Rollback triggers:** any access-control or disclosure check fails → remove
+   the drop-in, restart `laynes-api`, then revoke the grants. If needed, drop
+   the views and table (below).
+
+## Deployment summary
 
 1. As superuser, create the role: `CREATE ROLE laynes_bank_ro LOGIN PASSWORD '…' NOINHERIT;`
    Store the credentials in `/etc/laynes/bank-chat.env` (root, `0600`) as

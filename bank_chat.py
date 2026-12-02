@@ -92,9 +92,12 @@ def _read_env_file(path):
 
 
 def _credentials():
+    """ONLY from the root-only credentials file (never the process environment,
+    so a stray systemd Environment= line cannot bypass the 0600 check). The
+    credential is the trust boundary: whoever holds it can claim any user id
+    (see docs, "Trust boundary")."""
     env = _read_env_file(ENV_FILE)
-    user = os.environ.get("DB_BANK_RO_USER") or env.get("DB_BANK_RO_USER")
-    pw = os.environ.get("DB_BANK_RO_PASS") or env.get("DB_BANK_RO_PASS")
+    user, pw = env.get("DB_BANK_RO_USER"), env.get("DB_BANK_RO_PASS")
     return (user, pw) if user and pw else None
 
 
@@ -131,9 +134,23 @@ def _query(sql: str, params=(), user_id=None) -> list[dict]:
         conn.close()
 
 
+def provider_allowed(provider_name: str) -> bool:
+    """Bank data may be sent to this provider (feature on AND provider approved)."""
+    return _flag("BANK_CHAT_ENABLED") and (provider_name or "").lower() in approved_providers()
+
+
+# A conversation "contains bank data" once any of its logged turns ran a bank
+# tool. Its stored answers may then quote bank figures, so the whole history
+# may only ever be replayed to an approved provider, is withheld from other
+# administrators, and is not exportable (backend/api.py).
+BANK_CONVERSATION_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM chat_query_log WHERE conversation_id = %s "
+    "AND jsonb_path_exists(steps, '$[*].bank_tool'))")
+
+
 def tools_for_request(provider_name: str) -> list[dict]:
     """The bank tool schemas to offer for this turn, or [] (the default)."""
-    if not _flag("BANK_CHAT_ENABLED") or provider_name.lower() not in approved_providers():
+    if not provider_allowed(provider_name):
         return []
     if current_user() is None or not _credentials():
         return []
@@ -273,8 +290,10 @@ NOTES = [
     "balances and transactions agree). It does not mean it has been reconciled "
     "to the books.",
     "Internal transfers are bank-coded account transfers to/from another company "
-    "account. Other inter-company movements (ACH, wires) are not identified as "
-    "internal. Deposits are not necessarily sales revenue and withdrawals are not "
+    "account. Some transfers are recorded by the sending bank as ordinary "
+    "electronic debits, and inter-company ACH/wires are not identified, so "
+    "external_out can include money that went to another company account. "
+    "Deposits are not necessarily sales revenue and withdrawals are not "
     "necessarily expenses.",
 ]
 
@@ -313,8 +332,13 @@ def _coverage(start, end, args):
          GROUP BY s.account, s.legal_entity
         """, [start, end] + params)
     gaps = [r for r in _rows(rows) if r["months_without_statement"]]
+    ascope, aparams = _scope_sql(args, "a")
+    unverified = _rows(_query(f"""
+        SELECT a.account, a.legal_entity, a.unverified_statement_count
+          FROM v_bank_accounts_llm a WHERE a.statement_count = 0 {ascope}""", aparams))
     latest = _query("SELECT max(period_end) AS d FROM v_bank_statements_llm")[0]["d"]
     return {"accounts_with_missing_months": gaps,
+            "accounts_without_verified_statements": unverified,
             "latest_statement_period_end": _j(latest),
             "range_extends_past_imported_statements": bool(latest and end > latest)}
 
@@ -333,7 +357,7 @@ def list_bank_accounts(args):
     rows = _query(f"""
         SELECT a.account, a.product, a.legal_entity, a.dba_names, a.currency,
                a.first_statement_issued, a.last_statement_issued, a.statement_count,
-               c.missing_months, c.history_before_first_statement_not_imported
+               a.unverified_statement_count, c.missing_months, c.history_before_first_statement_not_imported
           FROM v_bank_accounts_llm a
           LEFT JOIN v_bank_statement_coverage_llm c ON c.bank_account_id = a.bank_account_id
          WHERE true {scope} ORDER BY a.legal_entity, a.account""", params)
@@ -350,12 +374,16 @@ def get_bank_balances(args):
     ascope, aparams = _scope_sql(args, "a")
 
     def one(m):
+        # one statement per account: the latest issued in that month
         rows = _query(f"""
-            SELECT s.account, s.legal_entity, s.statement_ref, s.statement_issued_date,
-                   s.period_start, s.period_end, s.opening_balance, s.closing_balance
-              FROM v_bank_statements_llm s
-             WHERE s.statement_month = %s {scope} ORDER BY s.legal_entity, s.account""",
-                      [m] + params)
+            SELECT * FROM (
+              SELECT DISTINCT ON (s.bank_account_id)
+                     s.account, s.legal_entity, s.statement_ref, s.statement_issued_date,
+                     s.period_start, s.period_end, s.opening_balance, s.closing_balance
+                FROM v_bank_statements_llm s
+               WHERE s.statement_month = %s {scope}
+               ORDER BY s.bank_account_id, s.statement_issued_date DESC) x
+             ORDER BY legal_entity, account""", [m] + params)
         missing = _query(f"""
             SELECT a.account, a.legal_entity FROM v_bank_accounts_llm a
              WHERE NOT EXISTS (SELECT 1 FROM v_bank_statements_llm s
@@ -400,6 +428,12 @@ def get_bank_cash_flow(args):
                    AS internal_transfers_in,
                coalesce(sum(t.debit) FILTER (WHERE t.transfer_scope IS NOT NULL), 0)
                    AS internal_transfers_out,
+               coalesce(sum(t.credit) FILTER (WHERE t.transfer_scope IS NOT NULL
+                                                AND NOT t.counterparty_same_entity), 0)
+                   AS intercompany_transfers_in,
+               coalesce(sum(t.debit) FILTER (WHERE t.transfer_scope IS NOT NULL
+                                               AND NOT t.counterparty_same_entity), 0)
+                   AS intercompany_transfers_out,
                coalesce(sum(t.credit) FILTER (WHERE t.transfer_scope IS NULL), 0)
                    AS external_in,
                coalesce(sum(t.debit) FILTER (WHERE t.transfer_scope IS NULL), 0)
@@ -411,7 +445,11 @@ def get_bank_cash_flow(args):
          GROUP BY 1 ORDER BY 1 LIMIT {MAX_ROWS + 1}""", [start, end] + params)
     truncated = len(rows) > MAX_ROWS
     return _result(_rows(rows[:MAX_ROWS]), start_date=str(start), end_date=str(end),
-                   group_by=group, basis="transaction dates", truncated=truncated,
+                   group_by=group, truncated=truncated,
+                   basis=("transaction dates. internal_transfers_* = transfers with another "
+                          "company account (intercompany_transfers_* is the part with a "
+                          "DIFFERENT legal entity: external from that entity's own view). "
+                          "external_* excludes all internal transfers."),
                    coverage=_coverage(start, end, args))
 
 
@@ -463,7 +501,8 @@ def search_bank_transactions(args):
     rows = _query(f"""
         SELECT t.txn_date, t.account, t.legal_entity, t.direction, t.credit, t.debit,
                t.signed_amount, t.transaction_type, t.category, t.description,
-               t.check_number, t.transfer_scope, t.counterparty_account, t.statement_ref
+               t.check_number, t.transfer_scope, t.counterparty_same_entity,
+               t.counterparty_account, t.statement_ref
           FROM v_bank_transactions_llm t WHERE {cond}
          ORDER BY {order_sql} LIMIT %s OFFSET %s""", params + sp + [limit, offset])
     tot = _query(f"""
@@ -530,13 +569,16 @@ def get_bank_statement_coverage(args):
     scope, params = _scope_sql(args, "c")
     rows = _query(f"""
         SELECT c.account, c.legal_entity, c.product, c.first_statement_month,
-               c.latest_imported_month, c.statement_count, c.missing_months,
+               c.latest_imported_month, c.statement_count, c.unverified_statement_count,
+               c.no_verified_statements, c.missing_months,
                c.history_before_first_statement_not_imported
           FROM v_bank_statement_coverage_llm c WHERE true {scope}
          ORDER BY cardinality(c.missing_months) DESC, c.legal_entity, c.account""", params)
     data = _rows(rows)
     return _result(data, accounts=len(data),
                    accounts_with_missing_months=sum(1 for r in data if r["missing_months"]),
+                   accounts_without_verified_statements=sum(
+                       1 for r in data if r["no_verified_statements"]),
                    accounts_whose_earlier_history_is_not_imported=sum(
                        1 for r in data if r["history_before_first_statement_not_imported"]))
 

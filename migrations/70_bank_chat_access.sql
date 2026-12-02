@@ -5,6 +5,10 @@
 -- CREATEROLE -- see docs/BANK_INTELLIGENCE_CHAT.md):
 --     CREATE ROLE laynes_bank_ro LOGIN PASSWORD '<from /etc/laynes/bank-chat.env>'
 --            NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+--     ALTER ROLE laynes_bank_ro SET search_path = public;
+--     REVOKE CREATE ON SCHEMA public FROM laynes_bank_ro;   -- harmless on PG15+
+--     REVOKE TEMPORARY ON DATABASE laynes FROM PUBLIC is NOT required; the role
+--     only ever runs the application's fixed SQL.
 -- Apply THIS file as the table owner (laynes_user). It refuses to run if the
 -- role is missing, so nothing is half-created.
 --
@@ -52,9 +56,15 @@ CREATE TABLE IF NOT EXISTS bank_chat_access (
     granted_by       text        NOT NULL,
     granted_at       timestamptz NOT NULL DEFAULT now(),
     revoked_at       timestamptz,
+    -- Entity grants cover only accounts that existed when granted, unless this
+    -- is explicitly set: a newly imported account never becomes visible by
+    -- accident.
+    include_future_accounts boolean NOT NULL DEFAULT false,
     note             text,
     CONSTRAINT bank_chat_access_one_target
-        CHECK ((bank_account_id IS NULL) <> (legal_entity IS NULL))
+        CHECK ((bank_account_id IS NULL) <> (legal_entity IS NULL)),
+    CONSTRAINT bank_chat_access_future_only_for_entity
+        CHECK (NOT include_future_accounts OR legal_entity IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS bank_chat_access_active_account_uniq
     ON bank_chat_access (user_id, bank_account_id)
@@ -82,7 +92,9 @@ SELECT DISTINCT a.id AS bank_account_id
   JOIN app_users u ON u.id = req.user_id AND u.is_active
   JOIN bank_chat_access g ON g.user_id = u.id AND g.revoked_at IS NULL
   JOIN bank_accounts a ON a.active
-                      AND (g.bank_account_id = a.id OR g.legal_entity = a.legal_entity);
+                      AND (g.bank_account_id = a.id
+                           OR (g.legal_entity = a.legal_entity
+                               AND (g.include_future_accounts OR a.created_at <= g.granted_at)));
 
 -- Every VERIFIED transaction, classified against ALL company accounts (so a
 -- transfer to a company account the user cannot see is still internal).
@@ -99,6 +111,8 @@ SELECT t.id, t.statement_id, t.bank_account_id, a.account_suffix, a.legal_entity
        CASE
          WHEN t.category = 'TRANSFER' AND cp.bank_account_id IS NOT NULL
               AND EXISTS (SELECT 1 FROM bank_transactions o
+                            JOIN bank_statements os ON os.id = o.statement_id
+                                                   AND os.validation_status = 'VERIFIED'
                            WHERE o.bank_account_id = cp.bank_account_id
                              AND o.category = 'TRANSFER'
                              AND o.direction <> t.direction
@@ -109,12 +123,14 @@ SELECT t.id, t.statement_id, t.bank_account_id, a.account_suffix, a.legal_entity
          WHEN t.category = 'TRANSFER' AND cp.bank_account_id IS NOT NULL
            THEN 'INTERNAL_UNMATCHED'
        END AS transfer_scope,
+       (cpa.legal_entity = a.legal_entity) AS counterparty_same_entity,
        s.statement_issued_date
   FROM bank_transactions t
   JOIN bank_statements s ON s.id = t.statement_id AND s.validation_status = 'VERIFIED'
   JOIN bank_accounts a ON a.id = t.bank_account_id
   LEFT JOIN sfx cp ON cp.account_suffix = t.counterparty_suffix
-                  AND cp.bank_account_id <> t.bank_account_id;
+                  AND cp.bank_account_id <> t.bank_account_id
+  LEFT JOIN bank_accounts cpa ON cpa.id = cp.bank_account_id;
 
 -- ---------------------------------------------------------------------------
 -- The eight views AI Chat may read (through laynes_bank_ro only).
@@ -125,10 +141,11 @@ SELECT a.id AS bank_account_id, 'xxxxx' || a.account_suffix AS account,
        a.account_suffix, a.product, a.legal_entity, a.dba_names, a.currency, a.active,
        min(s.statement_issued_date) AS first_statement_issued,
        max(s.statement_issued_date) AS last_statement_issued,
-       count(s.id) AS statement_count
+       count(s.id) FILTER (WHERE s.validation_status = 'VERIFIED') AS statement_count,
+       count(s.id) FILTER (WHERE s.validation_status <> 'VERIFIED') AS unverified_statement_count
   FROM bank_accounts a
   JOIN v_bank_chat_scope sc ON sc.bank_account_id = a.id
-  LEFT JOIN bank_statements s ON s.bank_account_id = a.id AND s.validation_status = 'VERIFIED'
+  LEFT JOIN bank_statements s ON s.bank_account_id = a.id
  GROUP BY a.id;
 
 -- 2. Statement balances (statement-date figures, never live balances)
@@ -154,13 +171,16 @@ SELECT c.id AS transaction_id, 'S' || c.statement_id AS statement_ref,
        c.txn_date, c.direction, c.credit, c.debit, c.signed_amount, c.currency,
        c.transaction_type, c.category, c.check_number, c.posted_after_cutoff,
        c.transfer_scope,
+       CASE WHEN c.transfer_scope IS NOT NULL THEN c.counterparty_same_entity END
+           AS counterparty_same_entity,
        CASE WHEN c.counterparty_account_id IN (SELECT bank_account_id FROM v_bank_chat_scope)
             THEN 'xxxxx' || c.counterparty_suffix END AS counterparty_account,
-       CASE WHEN c.counterparty_suffix IS NULL
-              OR c.counterparty_account_id IN (SELECT bank_account_id FROM v_bank_chat_scope)
-            THEN c.description
-            ELSE regexp_replace(c.description, 'x{3,}[0-9]{4}', '(another account)', 'g')
-       END AS description
+       -- Account references are never passed through in free text (the
+       -- authorized counterparty is in counterparty_account); SSN-shaped
+       -- groups are masked. Long digit runs were masked at import.
+       regexp_replace(
+           regexp_replace(c.description, '[xX*]{3,}[0-9]{4}', '(account)', 'g'),
+           '[0-9]{3}-[0-9]{2}-[0-9]{4}', 'xxx-xx-xxxx', 'g') AS description
   FROM v_bank_txn_classified c
   JOIN v_bank_chat_scope sc ON sc.bank_account_id = c.bank_account_id;
 
@@ -208,13 +228,12 @@ SELECT transaction_id, statement_ref, bank_account_id, account, account_suffix, 
 CREATE OR REPLACE VIEW v_bank_statement_coverage_llm WITH (security_barrier) AS
 WITH latest AS (
     SELECT date_trunc('month', max(statement_issued_date))::date AS last_month
-      FROM bank_statements WHERE validation_status = 'VERIFIED'
+      FROM v_bank_statements_llm
 ), acct AS (
     SELECT a.bank_account_id, a.account, a.account_suffix, a.legal_entity, a.product,
            date_trunc('month', a.first_statement_issued)::date AS first_month,
-           a.statement_count
+           a.statement_count, a.unverified_statement_count
       FROM v_bank_accounts_llm a
-     WHERE a.statement_count > 0
 ), months AS (
     SELECT acct.bank_account_id, gs::date AS month
       FROM acct, latest, generate_series(acct.first_month, latest.last_month, interval '1 month') gs
@@ -228,16 +247,18 @@ WITH latest AS (
 SELECT acct.bank_account_id, acct.account, acct.account_suffix, acct.legal_entity, acct.product,
        to_char(acct.first_month, 'YYYY-MM') AS first_statement_month,
        to_char((SELECT last_month FROM latest), 'YYYY-MM') AS latest_imported_month,
-       acct.statement_count,
+       acct.statement_count, acct.unverified_statement_count,
+       (acct.statement_count = 0) AS no_verified_statements,
        coalesce(array_agg(to_char(m.month, 'YYYY-MM') ORDER BY m.month)
-                FILTER (WHERE h.month IS NULL), '{}') AS missing_months,
+                FILTER (WHERE m.month IS NOT NULL AND h.month IS NULL), '{}') AS missing_months,
        (f.opening_balance <> 0) AS history_before_first_statement_not_imported
   FROM acct
-  JOIN months m ON m.bank_account_id = acct.bank_account_id
+  LEFT JOIN months m ON m.bank_account_id = acct.bank_account_id
   LEFT JOIN have h ON h.bank_account_id = m.bank_account_id AND h.month = m.month
   LEFT JOIN first_stmt f ON f.bank_account_id = acct.bank_account_id
  GROUP BY acct.bank_account_id, acct.account, acct.account_suffix, acct.legal_entity,
-          acct.product, acct.first_month, acct.statement_count, f.opening_balance;
+          acct.product, acct.first_month, acct.statement_count, acct.unverified_statement_count,
+          f.opening_balance;
 
 REVOKE ALL ON v_bank_chat_scope, v_bank_txn_classified, v_bank_accounts_llm,
               v_bank_statements_llm, v_bank_transactions_llm, v_bank_monthly_activity_llm,
