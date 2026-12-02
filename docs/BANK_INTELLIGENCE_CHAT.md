@@ -97,7 +97,8 @@ boundary.** It is protected as follows:
 
 | Path | Protection |
 |---|---|
-| Later turns replay the whole history to the provider | A conversation that ever ran a bank tool (`chat_query_log`) can continue **only** on an approved provider while the feature is on. Switching to another model gets HTTP 409. |
+| Later turns replay the whole history to the provider | A conversation that ever ran a bank tool is durably flagged (`chat_conversations.contains_bank_data`, written **before** the answer is stored; if the flag cannot be written, the answer is discarded). `chat_query_log` is a second signal. Such a conversation can continue **only** on an approved provider while the feature is on. Switching to another model gets HTTP 409. |
+| Legacy Streamlit app (`laynes-admin-chat`, installed but stopped) | It refuses to continue or export a bank conversation. The pilot runbook also disables the unit. |
 | `/api/admin/conversations/{id}` (any `super_admin`) | Assistant answers in another user's bank conversation are withheld; the questions stay visible. |
 | `/api/conversations/{id}/export` | Bank conversations cannot be exported (HTTP 409). |
 | Rendered answer | Markdown never renders images, so a payload hidden in a transaction memo cannot make the browser call out with data. |
@@ -256,22 +257,25 @@ Without step 2, no provider gets bank data, even with the flag set.
    verify:
    - `laynes_ro`, `laynes_monitor` and PUBLIC have no privilege on any bank object;
    - every view returns 0 rows without a user setting.
-3. **Code.** Merge the reviewed PR head and check out the release. The feature
+3. **Legacy app.** `systemctl disable laynes-admin-chat` (it is already stopped).
+   Migration 70 also adds `chat_conversations.contains_bank_data` and an index
+   on `chat_query_log(conversation_id)`, both additive.
+4. **Code.** Merge the reviewed PR head and check out the release. The feature
    stays **off**: there is no `BANK_CHAT_ENABLED`, so no restart is needed yet.
-4. **Grants.** For each approved account, run
+5. **Grants.** For each approved account, run
    `bank_chat_grants.py --grant --user-id <id> --account NNNN --by <approver>`,
    then `--list`.
-5. **Enable.** After approval, add a `laynes-api` drop-in:
+6. **Enable.** After approval, add a `laynes-api` drop-in:
    `Environment=BANK_CHAT_ENABLED=1`, `Environment=BANK_CHAT_PROVIDERS=anthropic`.
    Restart `laynes-api` only, with no chat job active. Also rebuild and deploy
    the frontend (the image fix).
-6. **Pilot checks (as the admin):**
+7. **Pilot checks (as the admin):**
    - the ten pilot questions answer correctly;
    - an unauthorized suffix is refused;
    - switching the bank conversation to OpenAI gets 409;
    - a viewer account gets no bank tools;
    - the admin view of the conversation from another admin withholds answers.
-7. **Rollback triggers:** any access-control or disclosure check fails → remove
+8. **Rollback triggers:** any access-control or disclosure check fails → remove
    the drop-in, restart `laynes-api`, then revoke the grants. If needed, drop
    the views and table (below).
 

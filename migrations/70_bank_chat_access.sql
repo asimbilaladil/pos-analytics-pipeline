@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS bank_chat_access (
     CONSTRAINT bank_chat_access_future_only_for_entity
         CHECK (NOT include_future_accounts OR legal_entity IS NOT NULL)
 );
+-- Idempotent for a database where an earlier draft of this file was applied.
+ALTER TABLE bank_chat_access ADD COLUMN IF NOT EXISTS include_future_accounts boolean NOT NULL DEFAULT false;
+
+-- Durable marker: set (with the job's answer) once a conversation used a bank
+-- tool. Gates provider choice, admin view and export (backend/api.py).
+-- Additive column + index on existing chat tables (small; owner laynes_user).
+ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS contains_bank_data boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS chat_query_log_conversation_idx ON chat_query_log (conversation_id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS bank_chat_access_active_account_uniq
     ON bank_chat_access (user_id, bank_account_id)
     WHERE revoked_at IS NULL AND bank_account_id IS NOT NULL;
@@ -139,8 +148,10 @@ SELECT t.id, t.statement_id, t.bank_account_id, a.account_suffix, a.legal_entity
 CREATE OR REPLACE VIEW v_bank_accounts_llm WITH (security_barrier) AS
 SELECT a.id AS bank_account_id, 'xxxxx' || a.account_suffix AS account,
        a.account_suffix, a.product, a.legal_entity, a.dba_names, a.currency, a.active,
-       min(s.statement_issued_date) AS first_statement_issued,
-       max(s.statement_issued_date) AS last_statement_issued,
+       min(s.statement_issued_date) FILTER (WHERE s.validation_status = 'VERIFIED')
+           AS first_statement_issued,
+       max(s.statement_issued_date) FILTER (WHERE s.validation_status = 'VERIFIED')
+           AS last_statement_issued,
        count(s.id) FILTER (WHERE s.validation_status = 'VERIFIED') AS statement_count,
        count(s.id) FILTER (WHERE s.validation_status <> 'VERIFIED') AS unverified_statement_count
   FROM bank_accounts a

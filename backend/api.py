@@ -336,6 +336,15 @@ def _ask(cid: int, question: str, model: str | None, user,
         # enabled) are scoped by the database to this user's granted accounts.
         with bank_chat.as_user(uid):
             answer, steps, dur, error = chat_svc.ask(history, question, model, attachments)
+        if bank_chat.steps_used_bank(steps):
+            # Flag BEFORE the answer is stored, so a stored bank answer always
+            # carries the marker (chat_query_log is best-effort). If the flag
+            # cannot be written, the answer is not kept.
+            try:
+                convo.mark_bank_data(cid)
+            except Exception:                       # noqa: BLE001
+                answer = ("The answer could not be stored safely. Please try again.")
+                error = error or "BankFlagError: conversation could not be marked"
         assistant_id = convo.add_message_returning_id(cid, "assistant", answer)
         convo.touch(cid)
         convo.log_query(uid, question, steps, answer, error, dur,

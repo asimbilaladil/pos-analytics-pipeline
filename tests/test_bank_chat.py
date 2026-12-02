@@ -75,9 +75,12 @@ q("DROP VIEW IF EXISTS v_bank_statement_coverage_llm, v_bank_internal_transfers_
   "v_bank_transactions_llm, v_bank_statements_llm, v_bank_accounts_llm, "
   "v_bank_txn_classified, v_bank_chat_scope CASCADE")
 q("DROP TABLE IF EXISTS bank_chat_access, bank_transaction_source_text, bank_transactions, "
-  "bank_statements, bank_accounts, bank_import_runs, app_users CASCADE")
+  "bank_statements, bank_accounts, bank_import_runs, app_users, chat_conversations, "
+  "chat_query_log CASCADE")
 q("""CREATE TABLE app_users (id bigserial PRIMARY KEY, email text UNIQUE NOT NULL,
        role text NOT NULL DEFAULT 'viewer', is_active boolean NOT NULL DEFAULT true)""")
+q("CREATE TABLE chat_conversations (id bigserial PRIMARY KEY, user_id bigint, title text, model text)")
+q("CREATE TABLE chat_query_log (id bigserial PRIMARY KEY, conversation_id bigint, steps jsonb)")
 q("SELECT 1 FROM pg_roles WHERE rolname = 'laynes_bank_ro'") or None
 if not q("SELECT 1 FROM pg_roles WHERE rolname = 'laynes_bank_ro'"):
     q("CREATE ROLE laynes_bank_ro LOGIN PASSWORD 'bank_test_pw' NOINHERIT")
@@ -86,7 +89,9 @@ psql = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", os.environ["DB_HOST"]
 penv = dict(os.environ, PGPASSWORD=os.environ["DB_PASS"])
 for mig in ("69_bank_statements.sql", "70_bank_chat_access.sql"):
     subprocess.run(psql + ["-f", os.path.join(ROOT, "migrations", mig)], check=True, env=penv)
-check("migrations 69 + 70 apply", True)
+subprocess.run(psql + ["-f", os.path.join(ROOT, "migrations", "70_bank_chat_access.sql")],
+               check=True, env=penv)
+check("migrations 69 + 70 apply, and 70 re-applies cleanly", True)
 
 # ---------------------------------------------------------------------------
 # Invented statements: 4 accounts, 3 legal entities
@@ -470,6 +475,9 @@ try:
           and cov["xxxxx4444"]["first_statement_month"] == "2026-10")
     check("coverage: complete accounts have no gaps",
           cov["xxxxx1111"]["missing_months"] == [] and cov["xxxxx2222"]["missing_months"] == [])
+    acc7 = [r for r in call("admin", "list_bank_accounts")[0]["data"] if r["account"] == "xxxxx7777"][0]
+    check("statement dates come from VERIFIED statements only",
+          acc7["first_statement_issued"] is None and acc7["last_statement_issued"] is None)
     check("coverage: account with no VERIFIED statement is reported, not silently dropped",
           cov["xxxxx7777"]["no_verified_statements"] is True
           and cov["xxxxx7777"]["unverified_statement_count"] == 1
@@ -580,8 +588,6 @@ try:
 
     # -----------------------------------------------------------------------
     print("\n-- conversations: provider lock, admin view, export --")
-    q("CREATE TABLE IF NOT EXISTS chat_query_log (id bigserial PRIMARY KEY, conversation_id bigint, "
-      "steps jsonb)")
     q("INSERT INTO chat_query_log (conversation_id, steps) VALUES (501, %s), (502, %s)",
       (json.dumps([{"sql": "select 1", "row_count": 1}]),
        json.dumps([{"sql": None, "bank_tool": "get_bank_balances", "row_count": 2}])))
@@ -589,6 +595,17 @@ try:
     from backend import conversations as CV  # noqa: E402
     check("non-bank conversation is not flagged", CV.has_bank_data(501) is False)
     check("conversation that ran a bank tool is flagged", CV.has_bank_data(502) is True)
+    q("INSERT INTO chat_conversations (id, user_id, title) VALUES (503, %s, 't')", (UID["alice"],))
+    check("unflagged conversation without bank log rows is not bank-bearing", CV.has_bank_data(503) is False)
+    CV.mark_bank_data(503)
+    check("durable flag alone marks a conversation (even if the log row was lost)",
+          CV.has_bank_data(503) is True)
+    try:
+        CV.mark_bank_data(999999)
+        mk = False
+    except RuntimeError:
+        mk = True
+    check("marking a missing conversation raises (answer then not kept)", mk)
     os.environ["BANK_CHAT_PROVIDERS"] = "anthropic"
     check("bank conversation may continue only with an approved provider",
           B.provider_allowed("anthropic") and not B.provider_allowed("openai"))
@@ -608,6 +625,14 @@ try:
     exp = api_src[api_src.index("def export_conversation("):]
     check("bank conversations cannot be exported", "convo.has_bank_data(cid)" in exp[:900])
     run_src = api_src[api_src.index("def _run("):]
+    check("bank flag is written BEFORE the answer is stored, and failure discards the answer",
+          run_src.index("convo.mark_bank_data(cid)") < run_src.index("convo.add_message_returning_id(cid, \"assistant\"")
+          and "could not be stored safely" in run_src)
+    legacy = open(os.path.join(ROOT, "admin_chat.py")).read()
+    check("legacy Streamlit app: no export and no continuation of bank conversations",
+          "if full and _has_bank_data(cid):" in legacy
+          and legacy.index("_has_bank_data(st.session_state.conversation_id)")
+          < legacy.index("chat_sql.answer_question(history, prompt"))
     check("job thread binds the authenticated user around the chat call",
           "with bank_chat.as_user(uid):" in run_src[:1500]
           and run_src.index("with bank_chat.as_user(uid):") < run_src.index("chat_svc.ask("))

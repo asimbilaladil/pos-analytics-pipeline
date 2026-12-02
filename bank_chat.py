@@ -144,8 +144,15 @@ def provider_allowed(provider_name: str) -> bool:
 # may only ever be replayed to an approved provider, is withheld from other
 # administrators, and is not exportable (backend/api.py).
 BANK_CONVERSATION_SQL = (
-    "SELECT EXISTS (SELECT 1 FROM chat_query_log WHERE conversation_id = %s "
-    "AND jsonb_path_exists(steps, '$[*].bank_tool'))")
+    "SELECT coalesce((SELECT contains_bank_data FROM chat_conversations WHERE id = %(c)s), false) "
+    "OR EXISTS (SELECT 1 FROM chat_query_log WHERE conversation_id = %(c)s "
+    "AND jsonb_path_exists(steps, '$[*].bank_tool')) AS has_bank")
+MARK_BANK_CONVERSATION_SQL = (
+    "UPDATE chat_conversations SET contains_bank_data = true WHERE id = %s RETURNING id")
+
+
+def steps_used_bank(steps) -> bool:
+    return any(isinstance(s, dict) and s.get("bank_tool") for s in (steps or []))
 
 
 def tools_for_request(provider_name: str) -> list[dict]:
