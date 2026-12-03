@@ -39,6 +39,9 @@ isolated_db.require_isolated()
 import psycopg2  # noqa: E402
 
 import r365_financial_load as L  # noqa: E402
+
+# write_period / write_history require a deletion-evidence writer (PR #59); tests keep it in memory.
+EVIDENCE_SINK = lambda rows: f"test-evidence://{len(rows)}"  # noqa: E731
 from monitoring import config as mcfg  # noqa: E402
 from monitoring import engine  # noqa: E402
 from monitoring.checks import r365  # noqa: E402
@@ -184,7 +187,7 @@ def new_run(trigger="scheduled"):
 
 def write(p, trigger="scheduled"):
     rid = new_run(trigger)
-    out = L.write_period(conn, rid, p, {"http_requests": 3, "fetch_seconds": 1})
+    out = L.write_period(conn, rid, p, {"http_requests": 3, "fetch_seconds": 1}, evidence=EVIDENCE_SINK)
     conn.commit()
     with conn.cursor() as k:
         k.execute("""SELECT id, trigger, status, rows_changed, rows_deleted, transaction_rows_changed,
@@ -258,7 +261,7 @@ legacy_cols = L._EXPENSE_VALS + L._EXPENSE_META + ["source_updated_at"]
 with conn.cursor() as k:                     # the PRE-FIX comparison, on the same rows, rolled back
     legacy_rows = [dict(r, source_updated_at=p81["source_last_sync_at"]) for r in copy.deepcopy(p81["expense_rows"])]
     legacy = L._replace(k, "r365_financial_period_expense", L._EXPENSE_PK, legacy_cols, legacy_rows, run1["id"],
-                        "fiscal_year = %s AND period_number = %s", (FY, PN))
+                        "fiscal_year = %s AND period_number = %s", (FY, PN), capture=[])
 conn.rollback()
 check("PRE-FIX comparison (sync time + coverage dates compared) reproduces the false positive: 25 changed",
       legacy[1] == 25, legacy)
@@ -314,10 +317,10 @@ with conn.cursor() as k:
     rows = copy.deepcopy(plan(amounts=CUR)["expense_rows"])
     rows[0]["approved_amount"] = None
     nz = L._replace(k, "r365_financial_period_expense", L._EXPENSE_PK, L._EXPENSE_VALS, rows, rid,
-                    "fiscal_year = %s AND period_number = %s", (FY, PN), uncompared=L._EXPENSE_META)
+                    "fiscal_year = %s AND period_number = %s", (FY, PN), uncompared=L._EXPENSE_META, capture=[])
     rows[0]["approved_amount"] = Decimal(0)
     zn = L._replace(k, "r365_financial_period_expense", L._EXPENSE_PK, L._EXPENSE_VALS, rows, rid,
-                    "fiscal_year = %s AND period_number = %s", (FY, PN), uncompared=L._EXPENSE_META)
+                    "fiscal_year = %s AND period_number = %s", (FY, PN), uncompared=L._EXPENSE_META, capture=[])
 conn.rollback()
 check("NULL -> value and value -> NULL/0 transitions are changes (NULL is not zero)",
       nz[1] == 1 and zn[1] == 1, (nz, zn))
@@ -330,7 +333,7 @@ with conn.cursor() as k:
     rows = copy.deepcopy(plan(amounts=CUR)["expense_rows"])
     rows[1]["period_end"] = D(2026, 10, 8)
     per = L._replace(k, "r365_financial_period_expense", L._EXPENSE_PK, L._EXPENSE_VALS, rows, rid,
-                     "fiscal_year = %s AND period_number = %s", (FY, PN), uncompared=L._EXPENSE_META)
+                     "fiscal_year = %s AND period_number = %s", (FY, PN), uncompared=L._EXPENSE_META, capture=[])
 conn.rollback()
 check("changed accounting-period dates on a row -> counted", per[1] == 1, per)
 try:
@@ -394,7 +397,7 @@ check("account-period counter unchanged for identical data (0 changed)", tx["acc
 cats, allp, lines, mapping = payloads(amounts=mixed, extra_loc=newloc)
 lines[0]["accountingDate"] = "2026-09-21"
 t2 = L.write_period(conn, new_run(), L.plan_period(FY, PN, CAL, cats, allp, lines, mapping, ["ELECTRICITY"]),
-                    {"http_requests": 3, "fetch_seconds": 1})
+                    {"http_requests": 3, "fetch_seconds": 1}, evidence=EVIDENCE_SINK)
 conn.commit()
 check("a genuinely changed transaction line is still counted (transaction counter untouched by the fix)",
       t2["transactions"][1] == 1, t2["transactions"])

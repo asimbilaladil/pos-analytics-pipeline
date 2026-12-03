@@ -24,6 +24,7 @@ bounded on COMPLETE, explicit override only). Every deleted line is archived in 
 Every record is SYNTHETIC. Writes go only to the isolated database.
 """
 import datetime
+import glob
 import gzip
 import json
 import os
@@ -152,7 +153,8 @@ EVIDENCE = []
 
 
 def evidence(rows):
-    EVIDENCE.append([json.loads(r) for r in rows])
+    """Evidence writer: each row is exact JSON text {"table": ..., "row": {...}}."""
+    EVIDENCE.append([json.loads(r, parse_float=Decimal) for r in rows])
     return f"mem://{len(EVIDENCE)}"
 
 
@@ -226,8 +228,15 @@ st = {"a": "T1", "b": "T1", "c": "T2", "d": "T3"}
 inc = [{"source_transaction_detail_id": "a2", "source_transaction_id": "T1"},
        {"source_transaction_detail_id": "c", "source_transaction_id": "T2"}]
 lines_, txns_ = L.split_superseded(st, inc)
-check("T1 re-issued (a,b -> a2): a and b superseded; T2 unchanged; T3 absent is NOT superseded",
+check("T1 re-issued (a,b -> a2, all ids new): a and b superseded; T2 unchanged; T3 absent is NOT superseded",
       lines_ == ["a", "b"] and txns_ == ["T1"], (lines_, txns_))
+sub = [{"source_transaction_detail_id": "a", "source_transaction_id": "T1"}]
+check("SUBSET of an existing transaction (a of a,b; no new id) supersedes NOTHING",
+      L.split_superseded(st, sub) == ([], []))
+mix = [{"source_transaction_detail_id": "a", "source_transaction_id": "T1"},
+       {"source_transaction_detail_id": "a9", "source_transaction_id": "T1"}]
+check("MIX of a kept id and a new id (b missing) supersedes NOTHING (b stays under the ordinary policy)",
+      L.split_superseded(st, mix) == ([], []))
 check("empty response supersedes nothing (an outage never deletes through this path)",
       L.split_superseded(st, []) == ([], []))
 same_amount = [{"source_transaction_detail_id": "z", "source_transaction_id": "T9"}]
@@ -253,8 +262,9 @@ check("run records 2 superseded lines in 1 re-issued transaction, 0 missing-tran
 check("deferred deletions stay empty (nothing was missing)",
       run["reconciliation"]["deletion_policy"]["deferred_deletions"] == {})
 check("evidence holds both removed lines in full (ids, transaction, amount exact)",
-      sorted(r["source_transaction_detail_id"] for r in EVIDENCE[-1]) == ["c1", "c2"]
-      and {Decimal(str(r["expense_amount"])) for r in EVIDENCE[-1]} == {Decimal("1500.00"), Decimal("210.50")}
+      sorted(r["row"]["source_transaction_detail_id"] for r in EVIDENCE[-1]) == ["c1", "c2"]
+      and {r["table"] for r in EVIDENCE[-1]} == {"r365_financial_transaction"}
+      and {r["row"]["expense_amount"] for r in EVIDENCE[-1]} == {Decimal("1500.00"), Decimal("210.50")}
       and ri["deleted_lines_evidence"] == f"mem://{len(EVIDENCE)}", EVIDENCE[-1:])
 check("category summary and approved line totals unchanged by an identical re-issue",
       category_totals() == before_cat, (before_cat, category_totals()))
@@ -337,7 +347,9 @@ ri = run["reconciliation"]["deletion_policy"]["transaction_reissue"]
 check("a transaction the source no longer reports is removed under the ordinary bound",
       "m3" not in ids() and ri["missing_transaction_lines_removed"] == 1
       and ri["superseded_lines_removed"] == 0, ri)
-check("its full row is archived as evidence", [r["source_transaction_detail_id"] for r in EVIDENCE[-1]] == ["m3"])
+check("its full row is archived as evidence",
+      [r["row"]["source_transaction_detail_id"] for r in EVIDENCE[-1]
+       if r["table"] == "r365_financial_transaction"] == ["m3"], EVIDENCE[-1:])
 
 print("10. existing mass-deletion safeguard is unchanged for missing transactions")
 reset()
@@ -440,7 +452,7 @@ with tempfile.TemporaryDirectory() as td:
           (oct(mode), path))
     check("rows kept as exact JSON (numeric not rounded) with run metadata",
           doc["rows"][0]["expense_amount"] == Decimal("1234567.890123") and doc["meta"]["run_id"] == 999
-          and doc["meta"]["deleted_lines"] == 1, doc)
+          and doc["meta"]["deleted_rows"] == 1, doc)
 reset()
 write(plan(base_lines()))
 calls = []
@@ -527,7 +539,230 @@ s = sched()
 check("a batch still RUNNING is the latest attempt but never a success",
       s["latest_outcome"] == "RUNNING" and s["last_ok"] == T2 + datetime.timedelta(days=1, seconds=3), s)
 
-print("17. guard")
+
+print("18. response with only SOME lines of an existing transaction (partial transaction)")
+reset()
+three = [ln("p1", "T-P", 0, "COGS", "100.00"), ln("p2", "T-P", 0, "COGS", "200.00"),
+         ln("p3", "T-P", 0, "PAPER", "30.00", status="Unapproved")] + base_lines()
+write(plan(three, status="COMPLETE"))
+snap = stored()
+subset = [ln("p1", "T-P", 0, "COGS", "100.00")] + base_lines()       # p2 (approved) and p3 (unapproved) missing
+out, run = write(plan(subset, status="PARTIAL"))
+check("PARTIAL source, subset of T-P: no line deleted (p2, p3 deferred as missing, not superseded)",
+      stored() == snap and run["reconciliation"]["deletion_policy"]["transaction_reissue"]
+      ["superseded_lines_removed"] == 0 and run["reconciliation"]["deletion_policy"]["deferred_deletions"]
+      .get("r365_financial_transaction") == 2, run["reconciliation"]["deletion_policy"])
+subset_unap = [ln("p1", "T-P", 0, "COGS", "100.00"), ln("p2", "T-P", 0, "COGS", "200.00")] + base_lines()
+out, run = write(plan(subset_unap, status="PARTIAL"))
+check("PARTIAL source, only the UNAPPROVED line missing (not covered by the summary reconciliation): kept",
+      "p3" in ids(), sorted(ids()))
+big = [ln(f"q{i}", "T-Q", 0, "COGS", "1.00") for i in range(40)] + base_lines()
+reset()
+write(plan(big, status="COMPLETE"))
+snap = stored()
+half = [ln(f"q{i}", "T-Q", 0, "COGS", "1.00") for i in range(20)] + base_lines()
+out, run = write(plan(half, status="COMPLETE"))
+check("COMPLETE source, half of a 40-line transaction missing: refused by the EXISTING bound, nothing deleted",
+      isinstance(out, L.ReconciliationError) and stored() == snap and run["status"] == "FAILED", out)
+mixed = [ln(f"q{i}", "T-Q", 0, "COGS", "1.00") for i in range(38)] + [ln("q-new", "T-Q", 0, "COGS", "2.00")] + base_lines()
+out, run = write(plan(mixed, status="PARTIAL"))
+check("PARTIAL source, kept ids + a new id with 2 old ids absent: nothing deleted (not a whole re-issue)",
+      {f"q{i}" for i in range(40)} <= ids() and "q-new" in ids(), run["reconciliation"]["deletion_policy"])
+reset()
+write(plan([ln("w1", "T-W", 0, "COGS", "10.00"), ln("w2", "T-W", 0, "COGS", "20.00")] + base_lines()))
+out, run = write(plan([ln("w1n", "T-W", 0, "COGS", "10.00")] + base_lines()))
+check("whole re-issue read only in part (w1n of w1n,w2n): old w1,w2 removed -- every stored line of T-W "
+      "was an old version, so no CURRENT line is deleted; w2n arrives on the next refresh",
+      ids() >= {"w1n"} and not ({"w1", "w2"} & ids()))
+
+print("19. deletion evidence is mandatory on every deletion path")
+import inspect  # noqa: E402
+for fn in (L.write_period, L.write_history):
+    prm = inspect.signature(fn).parameters["evidence"]
+    check(f"{fn.__name__}: 'evidence' is a REQUIRED keyword-only argument (cannot be omitted)",
+          prm.kind is inspect.Parameter.KEYWORD_ONLY and prm.default is inspect.Parameter.empty)
+check("_replace: 'capture' is REQUIRED keyword-only",
+      inspect.signature(L._replace).parameters["capture"].default is inspect.Parameter.empty)
+reset()
+write(plan(base_lines()))
+before = stored()
+with conn.cursor() as k:
+    k.execute("""INSERT INTO r365_financial_ingest_run (batch_id, trigger, target_kind, requested_fiscal_year,
+                   requested_period_number, loader_version) VALUES ('t', 'manual', 'PERIOD', 2026, 12, 't')
+                 RETURNING id""")
+    rid = k.fetchone()[0]
+conn.commit()
+for label, ev in (("evidence=None", None), ("writer returning no path", lambda rows: None)):
+    try:
+        L.write_period(conn, rid, plan(reissued), {}, evidence=ev)
+        conn.commit()
+        ok = False
+    except L.ReconciliationError:
+        conn.rollback()
+        ok = True
+    check(f"{label} with deletions due -> refused, rolled back, nothing deleted", ok and stored() == before)
+try:
+    L.write_period(conn, rid, plan(reissued), {})
+    ok = False
+except TypeError:
+    conn.rollback()
+    ok = True
+check("omitting evidence entirely -> TypeError before anything runs", ok and stored() == before)
+out = L.write_period(conn, rid, plan(base_lines()), {}, evidence=None)
+conn.commit()
+check("no deletion due -> no evidence needed (an unchanged refresh never fails)",
+      out["transaction_reissue"]["deleted_lines_evidence"] is None)
+# a COMPLETE refresh that drops a whole location also deletes period-expense / account-period rows
+reset()
+two_locs = base_lines()
+write(plan(two_locs, status="COMPLETE"))
+one_loc = [x for x in two_locs if x["locationId"] == LOCS[0][0]]
+out, run = write(plan(one_loc, status="COMPLETE"))
+tabs = {r["table"] for r in EVIDENCE[-1]}
+check("rows deleted from EVERY period table are archived (transaction, period_expense, account_period)",
+      {"r365_financial_transaction", "r365_financial_period_expense", "r365_financial_account_period"} <= tabs
+      and run["reconciliation"]["deletion_policy"]["transaction_reissue"]["deleted_rows_archived"]
+      == len(EVIDENCE[-1]), (tabs, len(EVIDENCE[-1])))
+
+print("20. history path (pre-calendar lines) needs the evidence too")
+H0, H1 = D(2025, 1, 1), D(2025, 12, 31)
+
+
+def hln(detail, txn, amount):
+    x = ln(detail, txn, 0, "COGS", amount)
+    x.update(accountingDate="2025-06-10", fiscalYear=None, periodNumber=None)
+    return x
+
+
+def write_hist(lines, ev=evidence):
+    with conn.cursor() as k:
+        k.execute("""INSERT INTO r365_financial_ingest_run (batch_id, trigger, target_kind, requested_start,
+                       requested_end, loader_version) VALUES ('t', 'manual', 'HISTORY', %s, %s, 't') RETURNING id""",
+                  (H0, H1))
+        rid_ = k.fetchone()[0]
+    conn.commit()
+    p = L.plan_history(lines, MAPPING, H0, H1)
+    try:
+        o = L.write_history(conn, rid_, p, {}, evidence=ev)
+        conn.commit()
+        return o
+    except L.ReconciliationError as e:
+        conn.rollback()
+        return e
+
+
+def hist_ids():
+    with conn.cursor() as k:
+        k.execute("SELECT source_transaction_detail_id FROM r365_financial_transaction WHERE fiscal_year IS NULL")
+        return {r[0] for r in k.fetchall()}
+
+
+reset()
+write_hist([hln("h1", "T-H", "5.00"), hln("h2", "T-H", "6.00")])
+o = write_hist([hln("h1n", "T-H", "5.00"), hln("h2n", "T-H", "6.00")], ev=None)
+check("history re-issue with evidence=None -> refused, nothing deleted",
+      isinstance(o, L.ReconciliationError) and hist_ids() == {"h1", "h2"}, o)
+o = write_hist([hln("h1n", "T-H", "5.00"), hln("h2n", "T-H", "6.00")])
+check("history re-issue with the writer -> old lines replaced and archived",
+      hist_ids() == {"h1n", "h2n"} and o["transaction_reissue"]["superseded_lines_removed"] == 2
+      and sorted(r["row"]["source_transaction_detail_id"] for r in EVIDENCE[-1]
+                 if r["table"] == "r365_financial_transaction") == ["h1", "h2"], o)
+
+print("21. stable-read proof: the source must not write while a target is read")
+SYNC = {"lastSuccessfulSyncAt": "2026-12-03T12:00:11.888Z", "lastSuccessfulSyncMode": "DAILY",
+        "lastRunStatus": "SUCCESS", "lastRunMode": "DAILY", "lastRunAt": "2026-12-03T12:00:01.000Z", "stale": False}
+
+
+def busy(before, after):
+    try:
+        L.check_source_quiescent({"sync": before}, {"sync": after}, "FY2026-P12")
+        return None
+    except L.SourceBusyError as e:
+        return str(e)
+
+
+check("identical sync, last run finished -> stable", busy(SYNC, dict(SYNC)) is None)
+check("a source run started during the read -> SourceBusyError",
+      busy(SYNC, dict(SYNC, lastRunAt="2026-12-03T13:01:30.000Z", lastRunStatus="RUNNING")) is not None)
+check("a source run started AND finished during the read -> SourceBusyError",
+      busy(SYNC, dict(SYNC, lastRunAt="2026-12-03T13:01:30.000Z")) is not None)
+check("a source run in progress for the whole read -> SourceBusyError",
+      busy(dict(SYNC, lastRunStatus="RUNNING"), dict(SYNC, lastRunStatus="RUNNING")) is not None)
+check("sync block missing -> SourceBusyError (cannot prove)", busy(None, SYNC) is not None)
+check("SourceBusyError is a SourceSchemaError (every existing fail-closed path catches it)",
+      issubclass(L.SourceBusyError, L.SourceSchemaError))
+
+
+class FakeSource:
+    """The source API as the orchestrator sees it. `writes_during_scan` simulates a source
+    sync committing between our first summary and the end of the detail scan."""
+    def __init__(self, lines, status, writes_during_scan=False):
+        self.lines, self.status, self.writes = lines, status, writes_during_scan
+        self.scanned, self.requests_made, self.seconds = False, 0, 0.0
+
+    def _summary(self, params):
+        sync = dict(SYNC, lastRunAt="2026-12-03T13:01:30.000Z") if self.scanned and self.writes else SYNC
+        p = plan_payloads(self.lines, 12, self.status, params.get("analytics_category"))
+        p["sync"] = sync
+        return json.dumps(p, default=float).encode()
+
+    def get(self, path, params=None):
+        self.requests_made += 1
+        assert path == ING.SUMMARY_PATH, path
+        return self._summary(params or {})
+
+    def detail(self, params):
+        self.requests_made += 1
+        self.scanned = True
+        return [dict(x) for x in self.lines]
+
+
+def plan_payloads(lines, pn, status, category):
+    sums = {}
+    for x in lines:
+        if x["status"] != "Approved":
+            continue
+        cat = x["analyticsCategory"] if x["mappingStatus"] == "VERIFIED" else "UNMAPPED"
+        k = (x["locationId"], x["locationName"], cat)
+        sums[k] = sums.get(k, Decimal(0)) + x["expenseAmount"]
+    elec = [srow(loc, n, pn, "ELECTRICITY", a, status) for (loc, n, c), a in sorted(sums.items()) if c == "ELECTRICITY"]
+    if category:
+        na = [(loc, n) for loc, n, _ in LOCS if not any(r["locationId"] == loc for r in elec)]
+        return summary(elec, pn, status, category, na)
+    return summary([dict(r) for r in elec] + [srow(loc, n, pn, "UNMAPPED", a, "UNMAPPED_ACCOUNTS")
+                                              for (loc, n, c), a in sorted(sums.items()) if c == "UNMAPPED"],
+                   pn, status)
+
+
+reset()
+cal_all = {(FY, pn_): CAL[pn_] for pn_ in CAL}
+with tempfile.TemporaryDirectory() as td:
+    ING.RAW_DIR, old_raw = td, ING.RAW_DIR
+    try:
+        logs = []
+        st1 = ING.ingest_period(conn, FakeSource(base_lines(), "PARTIAL"), FY, 12, cal_all, ["ELECTRICITY"],
+                                "b-t1", "manual", False, logs.append)
+        snap = stored()
+        st2 = ING.ingest_period(conn, FakeSource(reissued, "PARTIAL", writes_during_scan=True), FY, 12, cal_all,
+                                ["ELECTRICITY"], "b-t2", "manual", False, logs.append)
+        with conn.cursor() as k:
+            k.execute("SELECT status, error_code FROM r365_financial_ingest_run ORDER BY id DESC LIMIT 1")
+            last = k.fetchone()
+        check("orchestrator: source wrote during the scan -> target FAILED SOURCE_SYNCING, nothing written",
+              st1 == "PARTIAL" and st2 == "FAILED" and last == ("FAILED", "SOURCE_SYNCING") and stored() == snap,
+              (st1, st2, last, logs[-1:]))
+        st3 = ING.ingest_period(conn, FakeSource(reissued, "PARTIAL"), FY, 12, cal_all, ["ELECTRICITY"],
+                                "b-t3", "manual", False, logs.append)
+        files = glob.glob(os.path.join(td, "FY2026-P12", "run-*-deleted-lines.json.gz"))
+        check("orchestrator: stable read -> re-issue applied AND its 0600 evidence file written by the real writer",
+              st3 == "PARTIAL" and ids() == {"e1", "c1b", "c2b", "c3"} and len(files) == 1
+              and stat.S_IMODE(os.stat(files[0]).st_mode) == 0o600
+              and sorted(r["row"]["source_transaction_detail_id"] for r in
+                         json.loads(gzip.open(files[0]).read())["rows"]) == ["c1", "c2"], (st3, files, logs[-1:]))
+    finally:
+        ING.RAW_DIR = old_raw
+
+print("22. guard")
 check("ran against an isolated database only", os.environ["DB_NAME"].endswith("_test")
       and str(os.environ["DB_PORT"]) != "5432")
 conn.close()

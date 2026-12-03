@@ -174,7 +174,7 @@ orig = (L._replace, L._finish)
 
 
 def fake_replace(cur, table, pk, vals, rows, run_id, scope_sql, scope_params, stamp=None, deletion=None,
-                 uncompared=(), capture=None):
+                 uncompared=(), *, capture):
     calls.append((table, deletion))
     if deletion is not None and not deletion["allow"]:
         deletion.setdefault("deferred", {})[table] = 7
@@ -205,7 +205,7 @@ def plan(status):
 
 L._replace, L._finish = fake_replace, lambda cur, run_id, status, **f: finished.update(f, status=status)
 try:
-    L.write_period(Conn(), 1, plan("PARTIAL"), {})
+    L.write_period(Conn(), 1, plan("PARTIAL"), {}, evidence=lambda rows: "x")
     check("write_period passes the SAME no-delete policy to all four period tables on a PARTIAL source",
           len(calls) == 4 and all(d is not None and d["allow"] is False for _, d in calls), calls)
     import json
@@ -213,16 +213,16 @@ try:
     check("deferred deletions are recorded in the run's reconciliation evidence",
           pol["deletions_allowed"] is False and len(pol["deferred_deletions"]) == 4, pol)
     calls.clear()
-    L.write_period(Conn(), 2, plan("COMPLETE"), {})
+    L.write_period(Conn(), 2, plan("COMPLETE"), {}, evidence=lambda rows: "x")
     check("COMPLETE source -> deletions allowed (bounded), no override by default",
           all(d["allow"] and not d["override"] for _, d in calls))
     calls.clear()
-    L.write_period(Conn(), 3, plan("COMPLETE"), {}, allow_mass_delete=True)
+    L.write_period(Conn(), 3, plan("COMPLETE"), {}, allow_mass_delete=True, evidence=lambda rows: "x")
     pol = json.loads(finished["reconciliation"])["deletion_policy"]
     check("explicit override is passed to every table and recorded in the run",
           all(d["override"] for _, d in calls) and pol["mass_delete_override"] is True and pol["bound"]["never_empty_a_scope"])
     calls.clear()
-    L.write_period(Conn(), 4, plan("PARTIAL"), {}, allow_mass_delete=True)
+    L.write_period(Conn(), 4, plan("PARTIAL"), {}, allow_mass_delete=True, evidence=lambda rows: "x")
     check("override requested on a PARTIAL source is NOT granted", all(not d["override"] and not d["allow"] for _, d in calls))
 finally:
     L._replace, L._finish = orig

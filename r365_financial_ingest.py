@@ -238,9 +238,10 @@ def archive(target, run_id, fetched_at, payloads):
 # Targets
 # ---------------------------------------------------------------------------
 def deletion_evidence(target, run_id):
-    """-> callable(rows) writing every transaction line a refresh deletes (superseded
-    lines of re-issued transactions and lines of transactions the source no longer
-    reports), as the full stored rows, to a gzip JSON file next to the run's raw
+    """-> callable(rows) writing every row a refresh deletes from ANY R365 financial
+    table (transaction lines -- superseded or no longer reported -- and period /
+    candidate / account-period rows), as {"table", "row"} full stored rows, to a gzip
+    JSON file next to the run's raw
     archive (root 0600). Written INSIDE the period's database transaction: if the
     run then fails, the file names a run whose row says FAILED and nothing was
     deleted. A write failure fails the target, so nothing is ever deleted without
@@ -251,7 +252,7 @@ def deletion_evidence(target, run_id):
         os.chmod(d, 0o700)
         stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         path = os.path.join(d, f"run-{run_id}-{stamp}-deleted-lines.json.gz")
-        meta = json.dumps({"run_id": run_id, "target": target, "deleted_lines": len(rows),
+        meta = json.dumps({"run_id": run_id, "target": target, "deleted_rows": len(rows),
                            "orchestrator_version": ORCHESTRATOR_VERSION,
                            "loader_version": L.LOADER_VERSION})
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -275,6 +276,9 @@ def _run_target(conn, run_id, work, log, label):
     except FetchError as e:
         L.fail_run(conn, run_id, e.code, str(e), fetch)
         log(f"run {run_id} {label} FAILED {e.code}: {e}")
+    except L.SourceBusyError as e:
+        L.fail_run(conn, run_id, "SOURCE_SYNCING", str(e), fetch)
+        log(f"run {run_id} {label} FAILED SOURCE_SYNCING: {e}")
     except L.SourceSchemaError as e:
         L.fail_run(conn, run_id, "SOURCE_SCHEMA", str(e), fetch)
         log(f"run {run_id} {label} FAILED SOURCE_SCHEMA: {e}")
@@ -333,6 +337,10 @@ def ingest_period(conn, src, fy, pn, calendar, verified_categories, batch_id, tr
             path, digest = archive(label, run_id,
                                    datetime.datetime.now(datetime.timezone.utc), raws)
         lines = src.detail(base)
+        # stable-read proof: the source's sync block after the detail scan must equal the
+        # one in the FIRST summary of this target, with no source run in progress
+        L.check_source_quiescent(L.parse_payload(raws[0][1]),
+                                 L.parse_payload(src.get(SUMMARY_PATH, base)), label)
         _stamp_fetch(fetch, src, t_req, path, digest)
         cat_payloads = {cat: L.parse_payload(raw)
                         for cat, (_, raw) in zip(verified_categories, raws)}
@@ -376,7 +384,10 @@ def ingest_history(conn, src, calendar, batch_id, trigger, dry_run, log):
 
     def fetch_and_plan(fetch):
         t_req = (src.requests_made, src.seconds)
-        lines = src.detail({"start_date": start.isoformat(), "end_date": end.isoformat()})
+        rng = {"start_date": start.isoformat(), "end_date": end.isoformat()}
+        before = L.parse_payload(src.get(SUMMARY_PATH, rng))
+        lines = src.detail(rng)
+        L.check_source_quiescent(before, L.parse_payload(src.get(SUMMARY_PATH, rng)), "HISTORY")
         _stamp_fetch(fetch, src, t_req, None, None)
         with conn.cursor() as cur:
             mapping = L.load_mapping(cur)
