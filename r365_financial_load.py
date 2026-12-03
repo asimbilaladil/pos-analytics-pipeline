@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import r365_load as R  # noqa: E402  (shared: connect, load_mapping, secrets guard)
 import psycopg2.extras  # noqa: E402
 
-LOADER_VERSION = "r365_financial_load/1.1.0"
+LOADER_VERSION = "r365_financial_load/1.2.0"
 
 # Deletion safety (rows the source no longer reports for a period's scope):
 #  * deletions happen only when the source reports the period COMPLETE (and the
@@ -51,6 +51,14 @@ LOADER_VERSION = "r365_financial_load/1.1.0"
 #      - delete more than max(DELETION_MIN_ROWS, DELETION_MAX_FRACTION of the scope)
 #    fails the target and the whole period rolls back -- a truncated or re-scoped
 #    but self-consistent response can never wipe a period, whatever the table size;
+#  * EXCEPTION -- superseded lines of a RE-ISSUED transaction (see
+#    split_superseded): R365 gives a journal entry NEW line ids when it is edited
+#    or re-saved. A stored line whose source transaction id IS in the validated
+#    response but whose line id is NOT has been replaced by the source itself, so
+#    it is removed on every refresh, open or closed period, before the rules above
+#    are applied to the rest. Lines of transactions ABSENT from the response stay
+#    under the rules above (deferred on PARTIAL, bounded on COMPLETE). Identity is
+#    the source transaction id only -- never amounts, dates or accounts.
 #  * an operator who has verified an intentional mass removal re-runs ONE period with
 #    `--period FY P --allow-mass-delete`; the override is recorded in the run and still
 #    requires a COMPLETE source.
@@ -119,6 +127,36 @@ class SourceSchemaError(Exception):
 
 class ReconciliationError(Exception):
     """Summary and GL detail disagree. Fail closed: load nothing."""
+
+
+class SourceBusyError(SourceSchemaError):
+    """The source wrote (or was writing) GL lines while we read it, so the response
+    may mix two states (offset pagination over a changing table can skip lines,
+    including some lines of one transaction). Fail closed: load nothing."""
+
+
+SYNC_KEYS = ("lastRunAt", "lastRunStatus", "lastRunMode", "lastSuccessfulSyncAt")
+
+
+def check_source_quiescent(before, after, where):
+    """PURE. `before` / `after` = summary payloads fetched before the first and after
+    the last request of one target. The source records EVERY write of GL lines as a
+    run that is RUNNING from before its first write until it finishes (DAILY, REPAIR,
+    BACKFILL and the self-healing repair all go through its trackRun); its `sync`
+    block names the newest run. Identical sync blocks with no run RUNNING prove no
+    source write started, ran or finished while this target was read, so every
+    paginated page saw the same committed state: each transaction's lines in the
+    response are its complete current set. Anything else raises SourceBusyError."""
+    sb, sa = (before or {}).get("sync"), (after or {}).get("sync")
+    if not isinstance(sb, dict) or not isinstance(sa, dict):
+        raise SourceBusyError(f"{where}: source sync status missing; cannot prove a stable read")
+    for k in SYNC_KEYS:
+        if sb.get(k) != sa.get(k):
+            raise SourceBusyError(f"{where}: source sync changed during the read ({k}: "
+                                  f"{sb.get(k)!r} -> {sa.get(k)!r}); the source was writing")
+    if sb.get("lastRunStatus") == "RUNNING" or not sb.get("lastRunAt"):
+        raise SourceBusyError(f"{where}: a source sync run is in progress "
+                              f"(started {sb.get('lastRunAt')}); retry after it finishes")
 
 
 def parse_payload(raw):
@@ -634,8 +672,28 @@ def fail_run(conn, run_id, code, message, fetch=None):
     conn.commit()
 
 
+def _snapshot(cur, table, pk_cols, keys):
+    """Full stored rows about to be deleted, each as exact JSON TEXT
+    {"table": ..., "row": {...}} (numeric values never pass through float).
+    `keys` are primary-key tuples; composite keys are supported. Raises if any
+    key has no stored row, so the evidence always covers every deletion."""
+    keys = [k if isinstance(k, tuple) else (k,) for k in keys]
+    out = []
+    for i in range(0, len(keys), 1000):
+        chunk = keys[i:i + 1000]
+        cur.execute(f"SELECT json_build_object('table', %s, 'row', to_jsonb(t))::text "
+                    f"FROM {table} t WHERE ({', '.join(pk_cols)}) IN %s "
+                    f"ORDER BY {', '.join(pk_cols)}", (table, tuple(chunk)))
+        got = [r[0] for r in cur.fetchall()]
+        if len(got) != len(chunk):
+            raise ReconciliationError(f"{table}: deletion evidence covers {len(got)} of "
+                                      f"{len(chunk)} rows")
+        out.extend(got)
+    return out
+
+
 def _replace(cur, table, pk_cols, value_cols, rows, run_id, scope_sql, scope_params,
-             stamp=None, deletion=None, uncompared=()):
+             stamp=None, deletion=None, uncompared=(), *, capture):
     """Make `table` hold exactly `rows` within one scope. Returns
     (upserted, changed, deleted). Rows the source no longer reports for the
     scope (a re-classified or reversed posting) are deleted, so a refresh is a
@@ -645,6 +703,8 @@ def _replace(cur, table, pk_cols, value_cols, rows, run_id, scope_sql, scope_par
     uncompared = per-row columns that are written (kept current) but NOT
     compared: source metadata that moves on its own (e.g. a location's data
     coverage dates), so it never counts as a change to the scope's figures.
+    capture = REQUIRED list that receives the full stored row of every deleted row
+    (deletion evidence); a deletion without it is refused.
     `changed` counts only rows whose value_cols differ, by exact equality (money
     is Decimal end to end, so Decimal('1.0') == Decimal('1.00'); NULL is not zero)."""
     stamp = stamp or {}
@@ -657,6 +717,11 @@ def _replace(cur, table, pk_cols, value_cols, rows, run_id, scope_sql, scope_par
     if deletion_decision(table, len(before), len(gone), deletion, new_rows=len(rows)) == "defer":
         deletion.setdefault("deferred", {})[table] = len(gone)
         gone = []
+    if gone:
+        if capture is None:
+            raise ReconciliationError(f"{table}: refusing to delete {len(gone)} rows without "
+                                      "a deletion-evidence capture")
+        capture.extend(_snapshot(cur, table, pk_cols, gone))   # full rows, before deletion
     for k in gone:
         cur.execute(f"DELETE FROM {table} WHERE ({', '.join(pk_cols)}) = %s", (k,))
     changed = sum(1 for r in rows
@@ -710,11 +775,86 @@ _TXN_VALS = ["source_transaction_id", "transaction_number", "transaction_type",
              "source_class"]
 
 
-def _write_transactions(cur, run_id, plan, fetch, scope_sql, scope_params, deletion=None):
+def split_superseded(stored, incoming_rows):
+    """PURE. Which stored lines did the source itself replace?
+
+    stored         {source_transaction_detail_id: source_transaction_id} of the scope
+    incoming_rows  the validated response's transaction rows for the same scope
+    -> (superseded_line_ids, superseded_transaction_ids)
+
+    A transaction is RE-ISSUED when it is present in the response and NONE of its
+    incoming line ids is already stored for it: R365 gives an edited / re-saved
+    journal entry an entirely new set of line ids (verified on production FY2026 P12:
+    every one of 261 re-issued transactions replaced all of its line ids). Only then
+    are its stored lines SUPERSEDED.
+
+    Everything else stays under the ordinary deletion policy (deferred on PARTIAL,
+    bounded on COMPLETE):
+      * a transaction ABSENT from the response (genuinely deleted, or the response
+        is incomplete);
+      * a transaction whose incoming lines OVERLAP its stored lines but miss some of
+        them (a subset, or a mix of kept and new ids) -- that is either a genuine
+        line removal or a partial read, and the two cannot be told apart here.
+    Identity is the source transaction id and line ids ONLY -- never amounts, dates,
+    accounts or locations."""
+    incoming, by_txn = {}, {}
+    for r in incoming_rows:
+        incoming.setdefault(r["source_transaction_id"], set()).add(r["source_transaction_detail_id"])
+    for d, t in stored.items():
+        by_txn.setdefault(t, set()).add(d)
+    reissued = sorted(t for t, ids in incoming.items() if t in by_txn and not (ids & by_txn[t]))
+    lines = sorted(d for t in reissued for d in by_txn[t])
+    return lines, reissued
+
+
+def _write_transactions(cur, run_id, plan, fetch, scope_sql, scope_params, deletion=None,
+                        *, capture):
+    """Replace a scope's transaction lines. Returns ((upserted, changed, deleted), info).
+
+    1. superseded lines of re-issued transactions are deleted, on ANY refresh (open or
+       closed period, PARTIAL or COMPLETE): the transaction is in the validated
+       response, so the source's current line set for it is known;
+    2. everything else goes through _replace and the ordinary deletion policy, whose
+       bounds now apply to the scope WITHOUT the superseded lines -- so genuinely
+       missing transactions keep exactly the protection they had.
+    Every deleted row is snapshotted in full first into `capture`; the caller hands
+    the capture to the REQUIRED evidence writer before committing."""
     fetched_at = fetch.get("fetched_at") or datetime.datetime.now(datetime.timezone.utc)
-    return _replace(cur, "r365_financial_transaction", _TXN_PK, _TXN_VALS,
-                    plan["transaction_rows"], run_id, scope_sql, scope_params,
-                    stamp={"source_fetched_at": fetched_at}, deletion=deletion)
+    rows = plan["transaction_rows"]
+    cur.execute("SELECT source_transaction_detail_id, source_transaction_id "
+                f"FROM r365_financial_transaction WHERE {scope_sql}", scope_params)
+    stored = dict(cur.fetchall())
+    sup_lines, sup_txns = split_superseded(stored, rows)
+    if sup_lines:
+        capture.extend(_snapshot(cur, "r365_financial_transaction", _TXN_PK, sup_lines))
+        cur.execute("DELETE FROM r365_financial_transaction "
+                    f"WHERE source_transaction_detail_id = ANY(%s) AND ({scope_sql})",
+                    (sup_lines, *scope_params))
+        if cur.rowcount != len(sup_lines):
+            raise ReconciliationError(f"r365_financial_transaction: expected to remove "
+                                      f"{len(sup_lines)} superseded lines, removed {cur.rowcount}")
+    t = _replace(cur, "r365_financial_transaction", _TXN_PK, _TXN_VALS,
+                 rows, run_id, scope_sql, scope_params,
+                 stamp={"source_fetched_at": fetched_at}, deletion=deletion, capture=capture)
+    info = {"superseded_lines_removed": len(sup_lines),
+            "superseded_transactions": len(sup_txns),
+            "missing_transaction_lines_removed": t[2]}
+    return (t[0], t[1], t[2] + len(sup_lines)), info
+
+
+def _archive_deletions(capture, evidence):
+    """Hand every captured deleted row to the evidence writer. REQUIRED for any
+    deletion: no writer, or a writer that does not return a path, fails the target
+    and the caller's transaction rolls back (nothing is deleted)."""
+    if not capture:
+        return None
+    if not callable(evidence):
+        raise ReconciliationError(f"refusing to delete {len(capture)} rows: no deletion-evidence "
+                                  "writer")
+    path = evidence(capture)
+    if not path:
+        raise ReconciliationError("deletion-evidence writer returned no archive path")
+    return path
 
 
 def _finish(cur, run_id, status, **f):
@@ -754,8 +894,12 @@ def _fetch_cols(fetch):
             "raw_archive_path": fetch.get("raw_archive_path")}
 
 
-def write_period(conn, run_id, plan, fetch, allow_mass_delete=False):
-    """Replace one fiscal period's rows in all three period tables. Caller commits."""
+def write_period(conn, run_id, plan, fetch, allow_mass_delete=False, *, evidence):
+    """Replace one fiscal period's rows in all period tables. Caller commits.
+    evidence: REQUIRED callable(deleted rows as JSON text) -> archive path. Every row
+    deleted from ANY of the four period tables is archived before the run is finished;
+    if that fails, the target fails and nothing is deleted."""
+    capture = []
     fy, pn = plan["fiscal_year"], plan["period_number"]
     sync_at = plan["source_last_sync_at"]
     # Deletions only on a COMPLETE source response; otherwise upsert-only (deferred).
@@ -768,21 +912,26 @@ def write_period(conn, run_id, plan, fetch, allow_mass_delete=False):
         e = _replace(cur, "r365_financial_period_expense", _EXPENSE_PK, _EXPENSE_VALS,
                      plan["expense_rows"], run_id,
                      "fiscal_year = %s AND period_number = %s", (fy, pn), deletion=deletion,
-                     stamp={"source_updated_at": sync_at}, uncompared=_EXPENSE_META)
+                     stamp={"source_updated_at": sync_at}, uncompared=_EXPENSE_META,
+                     capture=capture)
         c = _replace(cur, "r365_financial_candidate_expense", _CAND_PK, _CAND_VALS,
                      plan["candidate_rows"], run_id,
-                     "fiscal_year = %s AND period_number = %s", (fy, pn), deletion=deletion)
+                     "fiscal_year = %s AND period_number = %s", (fy, pn), deletion=deletion,
+                     capture=capture)
         a = _replace(cur, "r365_financial_account_period", _ACCT_PERIOD_PK, _ACCT_PERIOD_VALS,
                      plan["account_period_rows"], run_id,
                      "bucket_kind = 'FISCAL_PERIOD' AND fiscal_year = %s AND period_number = %s",
-                     (fy, pn), deletion=deletion)
-        t = _write_transactions(cur, run_id, plan, fetch,
-                                "fiscal_year = %s AND period_number = %s", (fy, pn),
-                                deletion=deletion)
+                     (fy, pn), deletion=deletion, capture=capture)
+        t, reissue = _write_transactions(cur, run_id, plan, fetch,
+                                         "fiscal_year = %s AND period_number = %s", (fy, pn),
+                                         deletion=deletion, capture=capture)
+        reissue["deleted_rows_archived"] = len(capture)
+        reissue["deleted_lines_evidence"] = _archive_deletions(capture, evidence)
         plan["reconciliation"] = dict(plan["reconciliation"], deletion_policy={
             "deletions_allowed": deletion["allow"], "source_status": plan["status"],
             "mass_delete_override": deletion["override"],
             "deferred_deletions": deletion.get("deferred", {}),
+            "transaction_reissue": reissue,
             "bound": {"max_fraction": DELETION_MAX_FRACTION, "min_rows": DELETION_MIN_ROWS,
                       "near_total": DELETION_NEAR_TOTAL, "never_empty_a_scope": True}})
         _finish(cur, run_id, plan["status"],
@@ -803,17 +952,22 @@ def write_period(conn, run_id, plan, fetch, allow_mass_delete=False):
                 transaction_rows_upserted=t[0], transaction_rows_changed=t[1],
                 transaction_rows_deleted=t[2],
                 transaction_stats=_json(plan["transaction_stats"]), **_fetch_cols(fetch))
-    return {"expense": e, "candidates": c, "account_period": a, "transactions": t}
+    return {"expense": e, "candidates": c, "account_period": a, "transactions": t,
+            "transaction_reissue": reissue}
 
 
-def write_history(conn, run_id, plan, fetch):
+def write_history(conn, run_id, plan, fetch, *, evidence):
+    """Replace the pre-calendar history. evidence: REQUIRED, as for write_period."""
+    capture = []
     with conn.cursor() as cur:
         a = _replace(cur, "r365_financial_account_period", _ACCT_PERIOD_PK, _ACCT_PERIOD_VALS,
                      plan["account_period_rows"], run_id,
-                     "bucket_kind = 'CALENDAR_MONTH'", ())
-        t = _write_transactions(cur, run_id, plan, fetch,
-                                "fiscal_year IS NULL AND accounting_date BETWEEN %s AND %s",
-                                plan["range"])
+                     "bucket_kind = 'CALENDAR_MONTH'", (), capture=capture)
+        t, reissue = _write_transactions(
+            cur, run_id, plan, fetch, "fiscal_year IS NULL AND accounting_date BETWEEN %s AND %s",
+            plan["range"], capture=capture)
+        reissue["deleted_rows_archived"] = len(capture)
+        reissue["deleted_lines_evidence"] = _archive_deletions(capture, evidence)
         _finish(cur, run_id, plan["status"], rows_received=plan["detail_lines"],
                 rows_upserted=a[0], rows_changed=a[1], rows_deleted=a[2],
                 detail_lines_received=plan["detail_lines"], account_period_rows=a[0],
@@ -821,5 +975,6 @@ def write_history(conn, run_id, plan, fetch):
                 source_max_date=plan["source_max_date"],
                 transaction_rows_upserted=t[0], transaction_rows_changed=t[1],
                 transaction_rows_deleted=t[2],
+                reconciliation=_json({"transaction_reissue": reissue}),
                 transaction_stats=_json(plan["transaction_stats"]), **_fetch_cols(fetch))
-    return {"account_period": a, "transactions": t}
+    return {"account_period": a, "transactions": t, "transaction_reissue": reissue}

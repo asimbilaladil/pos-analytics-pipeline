@@ -23,6 +23,9 @@ from dotenv import load_dotenv
 
 load_dotenv(".env", override=True)
 import r365_financial_load as L  # noqa: E402
+
+# write_period / write_history require a deletion-evidence writer (PR #59); tests keep it in memory.
+EVIDENCE_SINK = lambda rows: f"test-evidence://{len(rows)}"  # noqa: E731
 import r365_financial_ingest as I  # noqa: E402
 
 D = datetime.date
@@ -403,8 +406,8 @@ try:
                    VALUES ('test', 'manual', 'PERIOD', %s, %s, 'test') RETURNING id""", (FY, PN))
     run_id = cur.fetchone()[0]
     fetch = {"http_requests": 3, "fetch_seconds": 1}
-    first = L.write_period(conn, run_id, plan(), fetch)
-    second = L.write_period(conn, run_id, plan(), fetch)
+    first = L.write_period(conn, run_id, plan(), fetch, evidence=EVIDENCE_SINK)
+    second = L.write_period(conn, run_id, plan(), fetch, evidence=EVIDENCE_SINK)
     check("first write inserts every row",
           first["expense"][0] == 4 and first["expense"][1] == 4, str(first["expense"]))
     check("re-writing the same payload changes nothing",
@@ -414,7 +417,7 @@ try:
     a["data"] = a["data"][:2]
     a["pagination"]["returned"] = 2
     li = li[:3]
-    third = L.write_period(conn, run_id, plan(allp=a, lines=li), fetch)
+    third = L.write_period(conn, run_id, plan(allp=a, lines=li), fetch, evidence=EVIDENCE_SINK)
     check("a bucket the source stops reporting is deleted (faithful replace)",
           third["expense"][2] == 1, str(third["expense"]))
     cur.execute("""SELECT expense_amount, row_kind FROM r365_financial_period_expense
@@ -459,8 +462,8 @@ try:
     c, a, li = build()
     li.append(line(5, A_ID, "LCF Airtex", "acc-elec", "6200-03", "ELECTRICITY", "VERIFIED",
                    "999", approved="Unapproved"))
-    t1 = L.write_period(conn, run_id, plan(lines=li), fetch)["transactions"]
-    t2 = L.write_period(conn, run_id, plan(lines=li), fetch)["transactions"]
+    t1 = L.write_period(conn, run_id, plan(lines=li), fetch, evidence=EVIDENCE_SINK)["transactions"]
+    t2 = L.write_period(conn, run_id, plan(lines=li), fetch, evidence=EVIDENCE_SINK)["transactions"]
     cur.execute("SELECT count(*), count(DISTINCT source_transaction_detail_id) FROM "
                 "r365_financial_transaction WHERE fiscal_year = %s AND period_number = %s", (FY, PN))
     n, nd = cur.fetchone()
@@ -479,7 +482,7 @@ try:
                     "-25.00"))                # a reversal
     c2["ELECTRICITY"]["data"][0]["expenseAmount"] = Decimal("175.50")
     a2["data"][0]["expenseAmount"] = Decimal("175.50")
-    t3 = L.write_period(conn, run_id, plan(cats=c2, allp=a2, lines=li2), fetch)["transactions"]
+    t3 = L.write_period(conn, run_id, plan(cats=c2, allp=a2, lines=li2), fetch, evidence=EVIDENCE_SINK)["transactions"]
     cur.execute("SELECT transaction_status, expense_amount FROM r365_financial_transaction "
                 "WHERE source_transaction_detail_id = 'd-5'")
     check("transactions: changed status/amount is UPDATED in place (same detail id)",
@@ -496,7 +499,7 @@ try:
     a3 = copy.deepcopy(a2)
     a3["data"] = a3["data"][:2]
     a3["pagination"]["returned"] = 2
-    t4 = L.write_period(conn, run_id, plan(cats=c2, allp=a3, lines=li3), fetch)["transactions"]
+    t4 = L.write_period(conn, run_id, plan(cats=c2, allp=a3, lines=li3), fetch, evidence=EVIDENCE_SINK)["transactions"]
     check("transactions: a line the source no longer publishes is removed", t4[2] == 1, str(t4))
     check("DB rejects a transaction violating expense = debit - credit",
           violates("INSERT INTO r365_financial_transaction (source_transaction_detail_id, "
