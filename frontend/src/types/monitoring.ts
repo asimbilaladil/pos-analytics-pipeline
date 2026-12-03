@@ -248,6 +248,8 @@ export interface MonitorFreshness {
   latest_checked_counts: Partial<Record<ResultState, number>>
   latest_verified_date: string | null
   latest_verified_label: string | null
+  /** R365 only: newest PROVISIONAL day loaded by the daily sync (never verified). */
+  latest_provisional_date?: string | null
   retry_pending: boolean
   pending: string[]
 }
