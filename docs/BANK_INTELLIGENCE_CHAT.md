@@ -441,7 +441,7 @@ Bank data is never touched.
    bank_chat_grants.py --grant --user-id <id> --all-current-accounts --by "<approver>"
    ```
    This creates explicit account grants for every currently active account: no entity grants and no future accounts. Accounts imported later need new grants.
-5. **Check grants:** `bank_chat_grants.py --verify`. Every approved user should show 30, and every other user 0.
+5. **Check grants:** `bank_chat_grants.py --verify --expect <id>=30 ...` (one `--expect` per approved user). It exits 0 only if every approved user sees exactly 30 accounts through 30 account grants and every other user sees 0. It is read-only (see "Verifying access in production").
 6. **(Optional) allowlist payees:** add owner-reviewed business payee prefixes to `bank_payee_allowlist`.
 7. **Retention:**
    1. Install `bank-chat-retention.{service,timer}`.
@@ -459,3 +459,35 @@ Bank data is never touched.
    - a bank conversation switched to OpenAI gets 409;
    - another admin's view withholds the answers.
 10. **Emergency disable:** remove the drop-in (or set `BANK_CHAT_ENABLED=0`) and restart `laynes-api`; bank tools disappear for everyone. Then, if needed: `bank_chat_grants.py --revoke --user-id <id> --all-current-accounts --by <name>`.
+
+## Verifying access in production (read-only only)
+
+The only supported production access check is:
+
+```
+bank_chat_grants.py --verify --expect 1=30 --expect 2=30
+```
+
+- **Read-only, enforced by the server.** `--list` and `--verify` open a session with `default_transaction_read_only=on` and a read-only psycopg2 session, and assert `transaction_read_only = on` before any query. A future edit that tries to write in these modes fails with SQLSTATE 25006 instead of changing a grant.
+- **Visibility is checked as the real role.** Visible accounts are counted through `laynes_bank_ro` and the views, exactly as AI Chat sees them. Active account and entity grants are counted from `bank_chat_access`.
+- **Never test revocation in production.** Revocation, re-grant, deactivation and write-refusal tests belong in `tests/test_bank_chat.py`, which refuses to run unless `DB_NAME` ends in `_test` on a non-5432 port.
+- **Write-refusal checks against production use privilege queries, never attempted writes.** For example: `has_table_privilege('laynes_bank_ro', 'bank_chat_access', 'INSERT')` must be false.
+
+### Incident 2026-12-03: a health check changed a production grant
+
+- **What ran:** an ad-hoc release-verification script (`verify_two_owner.py`, kept outside the repository, written for the PR #58 two-owner activation on 2026-12-02). It ran again at 2026-12-03 22:12 UTC as a "health check" during the PR #59 deployment.
+- **What it changed:** besides read-only checks, it ran as the table owner (`sudo -u postgres psql`):
+  - `UPDATE bank_chat_access SET revoked_at = now()` on Masroor's (user 2) grant for one account;
+  - `INSERT INTO bank_chat_access ... VALUES (2, <same account>, ...)` to re-grant it.
+- **Impact:** user 2 could not see one of 30 accounts for about 0.06 s. No other user's access changed, no bank data changed, and both owners have 30 active account grants afterwards.
+- **Audit trail:** the same script had already done this once at activation on 2026-12-02 20:46 UTC. The two runs left these rows, all kept unchanged:
+  - row 31: original grant, revoked by the first run on 2026-12-02 20:46:05;
+  - row 61: created by the first run's re-grant, revoked 2026-12-03 22:12:00.218;
+  - row 62: created by the second run's re-grant, 2026-12-03 22:12:00.274, still active.
+
+  The timestamps are accurate. `granted_by` on rows 61 and 62 ("Asim (owner instruction 2026-12-02, two-owner plan)") is text hard-coded in the script; those two grants were made by the automated test, not by a new owner instruction. Note "re-grant after revocation test" identifies them as test re-grants.
+- **Correction:**
+  - the script was replaced by this read-only `--verify --expect`;
+  - the destructive revoke/re-grant test now runs only in the isolated test suite;
+  - the original copy kept as release evidence is marked do-not-run.
+

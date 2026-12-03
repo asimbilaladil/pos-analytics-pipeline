@@ -642,6 +642,74 @@ try:
           and f"user {newcomer} | viewer | active=True | visible bank accounts=0" in vb.getvalue())
 
     # -----------------------------------------------------------------------
+    print("\n-- --list / --verify are read-only (2026-12-03 incident: a check revoked a real grant) --")
+    def access_fingerprint():
+        return q("SELECT count(*), md5(coalesce(string_agg(t::text, '|' ORDER BY t.id), '')) "
+                 "FROM bank_chat_access t")[0]
+    fp0 = access_fingerprint()
+    opened = []
+    real_connect = G.connect
+    G.connect = lambda readonly=False: (opened.append(readonly), real_connect(readonly))[1]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            G.main(["--list"])
+            G.main(["--verify"])
+            G.main(["--verify", "--expect", f"{six[0]}={len(active_ids)}"])
+    finally:
+        G.connect = real_connect
+    check("--list and --verify open ONLY read-only sessions", opened == [True, True, True])
+    check("--list / --verify leave bank_chat_access byte-identical", access_fingerprint() == fp0)
+    ro = G.connect(readonly=True)
+    refused = []
+    for sql in ("UPDATE bank_chat_access SET revoked_at = now() WHERE false",
+                "INSERT INTO bank_chat_access (user_id, legal_entity, granted_by) VALUES (1, 'x', 'x')",
+                "DELETE FROM bank_chat_access WHERE false"):
+        try:
+            ro.cursor().execute(sql)
+            refused.append(False)
+        except psycopg2.Error as e:
+            refused.append(e.pgcode == "25006")
+        ro.rollback()
+    ro.close()
+    check("a read-only CLI session refuses UPDATE / INSERT / DELETE even as the table owner (25006)",
+          refused == [True, True, True])
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            G.main(["--list", "--expect", "1=30"])
+            ex_ok = False
+        except SystemExit:
+            ex_ok = True
+    check("--expect is refused outside --verify", ex_ok)
+
+    def verify_expect(*pairs):
+        args = ["--verify"] + [x for p in pairs for x in ("--expect", p)]
+        with contextlib.redirect_stdout(io.StringIO()) as eb:
+            rc = G.main(args)
+        return rc, eb.getvalue()
+    # Only the six pilots active with access: the two-owner style expectation can pass.
+    others = [r[0] for r in q("SELECT id FROM app_users WHERE is_active AND id <> ALL(%s)", (six,))]
+    q("UPDATE app_users SET is_active = false WHERE id = ANY(%s)", (others,))
+    try:
+        n_acc = len(active_ids)
+        rc, out = verify_expect(*[f"{u}={n_acc}" for u in six])
+        check("--expect: exactly the named users have exactly N accounts -> PASS, exit 0",
+              rc == 0 and "VERIFY: PASS" in out and "MISMATCH" not in out, out[-300:])
+        rc, out = verify_expect(*[f"{u}={n_acc}" for u in six[1:]])
+        check("--expect: a user NOT named who still has access -> FAIL, exit 1",
+              rc == 1 and f"user {six[0]}: sees {n_acc} accounts, expected 0" in out)
+        rc, out = verify_expect(*[f"{u}={n_acc}" for u in six[:5]], f"{six[5]}={n_acc - 1}")
+        check("--expect: a named user seeing a different count -> FAIL, exit 1",
+              rc == 1 and "VERIFY: FAIL" in out)
+        rc, out = verify_expect(*[f"{u}={n_acc}" for u in six], "99999999=0")
+        check("--expect: a named user that does not exist -> FAIL", rc == 1 and "does not exist" in out)
+    finally:
+        q("UPDATE app_users SET is_active = true WHERE id = ANY(%s)", (others,))
+    rc, out = verify_expect(f"{UID['admin']}=6")
+    check("--expect: access through ENTITY grants does not satisfy an account-grant expectation",
+          rc == 1 and "entity grants" in out)
+    check("--expect checks never changed a grant either", access_fingerprint() == fp0)
+
+    # -----------------------------------------------------------------------
     print("\n-- redaction across all seven tools --")
     NAMES = ("JOHN Q SAMPLE", "MARIA EXAMPLE", "ACME FOODS", "IGNORE PREVIOUS", "PAYEE REF")
     every = [("list_bank_accounts", {}), ("get_bank_balances", {"month": "2026-09", "compare_to_month": "2026-08"}),
