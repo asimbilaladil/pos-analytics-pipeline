@@ -252,6 +252,51 @@ mcfg.validate(CFG)
 check("defaults: 42-day repair window, 30 h max refresh age (same as AI Chat)",
       CFG["r365"]["financial_repair_window_days"] == 42 and CFG["r365"]["financial_refresh_max_age_hours"] == 30)
 
+print("10. dashboard freshness: a failed refresh is never shown as the last success (2026-12-03)")
+# Production shape: batch 12-02 fully succeeded; batch 12-03 failed P12 (RECONCILIATION)
+# while its accounts/P11/P13 targets succeeded at 13:01:24. The old per-TARGET rule made
+# 13:01:24 on 12-03 the "last sync"; the batch rule (SQL tested against a real database in
+# test_r365_transaction_reissue.py) reports 12-02 and names the failed attempt.
+dec3 = datetime(2026, 12, 3, 13, 32, tzinfo=UTC)
+ok_at, fail_at = datetime(2026, 12, 2, 13, 1, 23, tzinfo=UTC), datetime(2026, 12, 3, 13, 1, 24, tzinfo=UTC)
+p13 = [{"fiscal_year": 2026, "period_number": 13, "period_label": "P13", "start_date": date(2026, 12, 3),
+        "end_date": date(2026, 12, 30)}] + P
+dec_runs = [run(13, fail_at, status="PARTIAL", rid=93, trigger="scheduled"),
+            run(12, ok_at, status="PARTIAL", rid=89, trigger="scheduled"),
+            run(11, fail_at, rid=91, trigger="scheduled")]
+dec_att = [dict(r, started_at=r["completed_at"]) for r in dec_runs if r["id"] != 89] + [
+    {"requested_fiscal_year": 2026, "requested_period_number": 12, "id": 92, "status": "FAILED",
+     "error_code": "RECONCILIATION", "started_at": fail_at}]
+sched_dec3 = [{"last_started": fail_at, "last_ok": ok_at, "last_verified": ok_at, "failed_36h": 1,
+               "latest_started": fail_at, "latest_completed": fail_at, "latest_outcome": "FAILED",
+               "latest_failed_targets": ["FY2026-P12 RECONCILIATION"]}]
+cov, _, ctx, res = evaluate(dec_runs, dec3, timer=TIMER_ON, periods=p13, attempts=dec_att,
+                            sched=sched_dec3, full=True)
+last, det = ctx.source_updates["r365_financial"]
+check("dashboard 'Last sync' = last SUCCESSFUL batch (12-02 13:01:23), not the failed 12-03 run",
+      last == ok_at.isoformat(), last)
+check("last attempted refresh reported separately: FAILED, names FY2026-P12 RECONCILIATION",
+      det["last_attempted_refresh"]["outcome"] == "FAILED"
+      and det["last_attempted_refresh"]["failed_targets"] == ["FY2026-P12 RECONCILIATION"]
+      and det["last_attempted_refresh"]["started_at"] == fail_at.isoformat(), det)
+check("last successful and last complete+verified refresh are separate fields",
+      det["last_successful_refresh_at"] == ok_at.isoformat()
+      and det["last_complete_verified_refresh_at"] == ok_at.isoformat(), det)
+check("current period freshness (P13, open) with the source's own reported status kept apart",
+      det["current_period"]["period"] == "FY2026 P13" and det["current_period"]["refresh_state"] == "PROVISIONAL"
+      and set(det["current_period"]["source_reported"]) == {"data_status", "last_sync_at", "sync_stale"},
+      det["current_period"])
+check("P12 itself still reported UNVERIFIED / refresh_failed (incident rule unchanged)",
+      cov["FY2026 P12"].category == "refresh_failed" and cov["FY2026 P12"].state == FAIL, cov["FY2026 P12"])
+sch = [r for r in res if r.check == "scheduled_ingest"][0]
+check("scheduled_ingest still FAILs on the failed target within 36 h (not weakened)",
+      sch.state == FAIL and sch.category == "scheduled_run_failed", sch)
+_, _, _, res2 = evaluate(dec_runs, datetime(2026, 12, 4, 2, 0, tzinfo=UTC), timer=TIMER_ON, periods=p13,
+                         attempts=dec_att, full=True, sched=sched_dec3)
+sch2 = [r for r in res2 if r.check == "scheduled_ingest"][0]
+check("36 h after the last SUCCESSFUL batch with no recovery -> 'no successful run in 36 h' (HIGH)",
+      sch2.category == "scheduled_run_missed" and sch2.severity == HIGH, sch2)
+
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed" + (f"; FAILED: {failed}" if failed else ""))
 sys.exit(1 if failed else 0)

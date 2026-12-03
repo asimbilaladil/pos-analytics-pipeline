@@ -99,6 +99,50 @@ and deletions are counted in the run row.
 - Lines moved to another period are not duplicated: the transaction key is the source line ID,
   and the other period's upsert moves the row.
 
+**Re-issued transactions (fix of 2026-12-03, FY2026 P12).**
+- **What R365 does:** when a journal entry is edited or re-saved, R365 gives its lines **new
+  line IDs**. The source server already replaces a transaction's lines by transaction ID.
+- **The defect:** while a period was open (a PARTIAL source), this loader deferred *every*
+  deletion, so each re-issue left the old lines behind. P12 piled up 752 → 5,271 superseded
+  lines over seven daily refreshes (approved COGS journal entries, re-saved daily by R365 for
+  a rolling window). The P12 line-level drill-down counted them repeatedly, and on the first
+  COMPLETE pull after close the accumulated removal (6,045 of 18,632) exceeded the bound, so
+  run 92 failed with RECONCILIATION (fail-closed; nothing written).
+- **The rule now (`split_superseded`, `_write_transactions`):**
+  - A stored line is **superseded** when its source *transaction* ID is in the validated
+    response but its *line* ID is not. Those lines are removed on **every** refresh, open or
+    closed period, PARTIAL or COMPLETE source.
+  - Identity is the source transaction ID **only**, never amounts, dates, accounts or
+    locations. A new transaction with identical figures never replaces another one.
+  - Lines of transactions **absent** from the response are not superseded. They keep the
+    rules above: deferred on PARTIAL; bounded, and refused if empty or near-total, on
+    COMPLETE; `--allow-mass-delete` the only override. The bound is computed on the scope
+    *without* the superseded lines, so genuinely missing transactions get exactly the same
+    protection.
+  - The response is already validated before anything is written: the line total holds
+    steady through the scan, the line count equals the total, there are no duplicate line
+    IDs, and every summary bucket reconciles with approved detail per location. An outage
+    or empty response supersedes nothing.
+  - Statuses come from the source line: an Unapproved entry that is approved and
+    re-issued becomes Approved lines, and an entry edited while still Unapproved stays
+    Unapproved.
+  - The scope is the period, so a transaction re-dated into the next period never removes
+    the earlier period's lines. That earlier period treats them as a missing transaction.
+- **Audit evidence:** every deleted line (superseded or missing transaction) is snapshotted in
+  full, as exact JSON, before deletion.
+  - It is written to
+    `/var/lib/laynes/r365-financial/raw/<target>/run-<id>-<UTC>-deleted-lines.json.gz`
+    (root 0600, inside the period's transaction).
+  - If that file cannot be written, the target fails and nothing is deleted.
+  - The run's `reconciliation.deletion_policy.transaction_reissue` records
+    `superseded_lines_removed`, `superseded_transactions`,
+    `missing_transaction_lines_removed` and `deleted_lines_evidence`.
+  - `transaction_rows_deleted` counts both kinds.
+- **Effect on figures:** verified categories come from the source summary, and local
+  categories from approved lines of their mapped accounts. A superseded line of an unmapped
+  account (the P12 case: 4500/5000/5500/7025/8000 accounts) changes **no** category total;
+  it only removes over-counting from the line-level drill-down.
+
 ## One shared freshness rule: `r365_financial_freshness.period_refresh_state()`
 
 | State | Meaning | What AI Chat and MCP are told |
@@ -129,6 +173,27 @@ and is not a defect; for a **closed** period it is UNVERIFIED.
 | `scheduled_ingest` | timer missing or disabled (`scheduled_ingest_missing`), inactive, no successful scheduled run in 36 h (`scheduled_run_missed`), failed targets in 36 h (`scheduled_run_failed`) |
 | `period_coverage` | the shared rule, per period: `missing_ingestion`, `stale_after_close`, `refresh_overdue`, `not_refreshed_after_repair_window`, `current_period_stale`, `refresh_failed`, `source_incomplete`, `source_status_unknown`, `reconciliation_failed`, `reconciliation_unknown` (HIGH), `source_changed_final_period` (a scheduled refresh changed rows of a FINAL period). PROVISIONAL and FINAL are OK, so an incident resolves once the sync catches up. |
 | `period_source_sync` | the **source server's** own freshness flag, kept separate from our latest local load. Evidence carries `source_freshness` and `last_load` separately. |
+
+**Dashboard freshness ("Last sync" for R365 financial, fixed 2026-12-03).**
+- A scheduled run is one **batch**: accounts plus every targeted period, sharing `batch_id`.
+  Freshness is judged per batch, never per target row.
+- **The old behaviour:** the newest successful *target* was shown as the last sync. On
+  2026-12-03 the P12 target failed while the accounts, P11 and P13 targets succeeded, so the
+  failed run appeared as a success at 13:01:24.
+- `source_status.last_success_at` (the dashboard's "Last sync") is now the **last successful
+  refresh**: the newest batch with no FAILED or RUNNING target.
+- `source_status.detail` keeps the separate facts:
+  - `last_attempted_refresh`: `started_at`, `completed_at`, `outcome` (one of
+    `COMPLETE_VERIFIED`, `SUCCEEDED_INCOMPLETE`, `FAILED`, `RUNNING`) and `failed_targets`,
+    e.g. `["FY2026-P12 RECONCILIATION"]`;
+  - `last_successful_refresh_at`;
+  - `last_complete_verified_refresh_at`: no failed target, every period target reconciled,
+    and COMPLETE, or PARTIAL only because that period was still open when the batch ran;
+  - `current_period`: the shared refresh state, the last load, and `source_reported` (the
+    source's own `data_status`, `last_sync_at` and `sync_stale`).
+- `scheduled_run_missed` ("no successful scheduled run in 36 h") now uses the batch rule, so
+  a batch with a failed target no longer counts as a success. The
+  `scheduled_run_failed` rule (any failed target in 36 h) is unchanged.
 
 Expected incidents on today's data once deployed:
 - `scheduled_ingest_missing` (HIGH), until the timer is installed;

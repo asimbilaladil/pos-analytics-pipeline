@@ -174,7 +174,7 @@ orig = (L._replace, L._finish)
 
 
 def fake_replace(cur, table, pk, vals, rows, run_id, scope_sql, scope_params, stamp=None, deletion=None,
-                 uncompared=()):
+                 uncompared=(), capture=None):
     calls.append((table, deletion))
     if deletion is not None and not deletion["allow"]:
         deletion.setdefault("deferred", {})[table] = 7
@@ -182,8 +182,12 @@ def fake_replace(cur, table, pk, vals, rows, run_id, scope_sql, scope_params, st
 
 
 class Cur:
+    # The transaction writer first reads the scope's stored (line id, transaction id)
+    # pairs to find superseded lines of re-issued transactions; an empty scope has none.
     def __enter__(self): return self
     def __exit__(self, *a): return False
+    def execute(self, sql, params=None): self.rowcount = 0
+    def fetchall(self): return []
 
 
 class Conn:

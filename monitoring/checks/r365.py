@@ -144,7 +144,8 @@ LIMIT %(n)s
 _PERIOD_RUN_SQL = """
 SELECT DISTINCT ON (requested_fiscal_year, requested_period_number)
        requested_fiscal_year, requested_period_number, id, status, completed_at,
-       reconciliation_ok, source_sync_stale, source_last_sync_at, error_code, trigger,
+       reconciliation_ok, source_sync_stale, source_last_sync_at, source_data_status,
+       error_code, trigger,
        rows_changed, rows_deleted, transaction_rows_changed, transaction_rows_deleted
 FROM r365_financial_ingest_run
 WHERE target_kind = 'PERIOD' AND status IN ('COMPLETE', 'PARTIAL')
@@ -159,13 +160,53 @@ WHERE target_kind = 'PERIOD' AND status <> 'RUNNING'
 ORDER BY requested_fiscal_year, requested_period_number, id DESC
 """
 
+# Scheduled freshness is judged per BATCH (one timer run = accounts + every targeted
+# period, sharing batch_id), never per target row: a run whose P12 target FAILED while
+# its accounts/P11/P13 targets succeeded is a FAILED refresh, not a success (before
+# this, the newest successful TARGET row was shown as the last successful sync).
+#   last_started   newest scheduled target start          -> last ATTEMPTED refresh
+#   last_ok        newest batch with no FAILED/RUNNING target -> last SUCCESSFUL refresh
+#   last_verified  ... and every period target reconciled, COMPLETE, or PARTIAL only
+#                  because that period was still open when the batch ran
+#                                                          -> last COMPLETE + VERIFIED
+#   latest_*       outcome of the newest batch and the targets it failed
 _SCHEDULED_SQL = """ /* r365_fin_scheduled */
-SELECT max(started_at) AS last_started,
-       max(completed_at) FILTER (WHERE status IN ('COMPLETE', 'PARTIAL')) AS last_ok,
-       count(*) FILTER (WHERE status = 'FAILED' AND started_at > now() - interval '36 hours')
-           AS failed_36h
-FROM r365_financial_ingest_run
-WHERE trigger = 'scheduled'
+WITH t AS (
+    SELECT batch_id, started_at, completed_at, status, target_kind, error_code,
+           requested_fiscal_year, requested_period_number, requested_end, reconciliation_ok
+    FROM r365_financial_ingest_run
+    WHERE trigger = 'scheduled'
+), b AS (
+    SELECT batch_id, min(started_at) AS started_at, max(completed_at) AS completed_at,
+           bool_or(status = 'RUNNING') AS running,
+           bool_or(status = 'FAILED') AS failed,
+           bool_and(status = 'COMPLETE'
+                    OR (status = 'PARTIAL' AND target_kind = 'PERIOD'
+                        AND requested_end >= (started_at AT TIME ZONE 'America/Chicago')::date))
+               AS complete,
+           bool_and(target_kind <> 'PERIOD' OR reconciliation_ok IS TRUE) AS reconciled
+    FROM t GROUP BY batch_id
+), latest AS (
+    SELECT * FROM b ORDER BY started_at DESC LIMIT 1
+)
+SELECT (SELECT max(started_at) FROM t) AS last_started,
+       (SELECT max(completed_at) FROM b WHERE NOT running AND NOT failed) AS last_ok,
+       (SELECT max(completed_at) FROM b
+         WHERE NOT running AND NOT failed AND complete AND reconciled) AS last_verified,
+       (SELECT count(*) FROM t
+         WHERE status = 'FAILED' AND started_at > now() - interval '36 hours') AS failed_36h,
+       (SELECT started_at FROM latest) AS latest_started,
+       (SELECT completed_at FROM latest) AS latest_completed,
+       (SELECT CASE WHEN running THEN 'RUNNING' WHEN failed THEN 'FAILED'
+                    WHEN complete AND reconciled THEN 'COMPLETE_VERIFIED'
+                    ELSE 'SUCCEEDED_INCOMPLETE' END FROM latest) AS latest_outcome,
+       (SELECT coalesce(json_agg(CASE WHEN t.target_kind = 'PERIOD'
+                                      THEN 'FY' || t.requested_fiscal_year || '-P'
+                                           || t.requested_period_number
+                                      ELSE t.target_kind END
+                                 || ' ' || coalesce(t.error_code, 'FAILED')
+                                 ORDER BY t.started_at), '[]'::json)
+          FROM t JOIN latest l USING (batch_id) WHERE t.status = 'FAILED') AS latest_failed_targets
 """
 
 
@@ -241,9 +282,10 @@ def financial(ctx) -> list[CheckResult]:
     # -- 1. the automatic sync itself -------------------------------------------------
     sbase = dict(source=SRC_R365_FIN, check=CHECK_SCHEDULE, qualifier=timer["unit"],
                  expected="scheduled financial ingest installed, enabled, and run within 36 h")
+    refresh = _refresh_summary(sched)
     sev = {"timer": timer, "last_scheduled_start": _iso(sched.get("last_started")),
            "last_scheduled_success": _iso(sched.get("last_ok")),
-           "scheduled_failures_36h": sched.get("failed_36h")}
+           "scheduled_failures_36h": sched.get("failed_36h"), "refresh": refresh}
     if timer.get("installed") is None:
         pass   # systemd unreadable: no verdict (services checks report systemd itself)
     elif not timer["installed"] or not timer["enabled"]:
@@ -272,7 +314,7 @@ def financial(ctx) -> list[CheckResult]:
                                evidence=sev, **sbase))
 
     # -- 2/3. per period ------------------------------------------------------------
-    newest = None
+    current = None
     for p in periods:
         label = f"FY{p['fiscal_year']} {p['period_label'] or 'P' + str(p['period_number'])}"
         key = (p["fiscal_year"], p["period_number"])
@@ -284,8 +326,6 @@ def financial(ctx) -> list[CheckResult]:
                        business_date=p["end_date"].isoformat(),
                        expected="source reports its own data sync as current")
         run, att = runs.get(key), attempts.get(key)
-        if run and run["completed_at"]:
-            newest = max(newest or run["completed_at"], run["completed_at"])
         period_open = p["end_date"] >= today
         state, code, reason = FR.period_refresh_state(
             period_end=p["end_date"], today=today, now=ctx.now,
@@ -295,6 +335,16 @@ def financial(ctx) -> list[CheckResult]:
             refresh_failed=bool(att and run and att["id"] != run["id"] and att["status"] == "FAILED"),
             repair_window_days=cfg["financial_repair_window_days"],
             max_age_hours=cfg["financial_refresh_max_age_hours"])
+        if p["start_date"] <= today <= p["end_date"]:
+            current = {"period": label, "refresh_state": state, "refresh_state_code": code,
+                       "refresh_state_reason": reason,
+                       "last_load_at": _iso(run["completed_at"]) if run else None,
+                       "last_load_status": run["status"] if run else None,
+                       # what the SOURCE said about itself at that load
+                       "source_reported": None if not run else {
+                           "data_status": run.get("source_data_status"),
+                           "last_sync_at": _iso(run["source_last_sync_at"]),
+                           "sync_stale": run["source_sync_stale"]}}
         changed = None if not run else sum(int(run.get(k) or 0) for k in (
             "rows_changed", "rows_deleted", "transaction_rows_changed", "transaction_rows_deleted"))
         ev = {"period_start": p["start_date"].isoformat(), "period_end": p["end_date"].isoformat(),
@@ -359,10 +409,25 @@ def financial(ctx) -> list[CheckResult]:
             continue
         out.append(CheckResult(state=FAIL, severity=sev_, category=cat, title=title,
                                actual=reason, evidence=ev, actions=_actions("fin", timer), **base))
-    ctx.source_status(SRC_R365_FIN, newest, {"timer_installed": timer.get("installed"),
-                                             "scheduled_ingest": timer,
-                                             "last_scheduled_success": _iso(sched.get("last_ok"))})
+    # "Last sync" on the dashboard = the last SUCCESSFUL scheduled refresh (a batch with
+    # no failed target). A failed or partly failed run is reported as the last ATTEMPT,
+    # never as a success; "complete and verified" is reported separately.
+    ctx.source_status(SRC_R365_FIN, sched.get("last_ok"),
+                      {"timer_installed": timer.get("installed"), "scheduled_ingest": timer,
+                       "last_scheduled_success": _iso(sched.get("last_ok")),
+                       **refresh, "current_period": current})
     return out
+
+
+def _refresh_summary(sched: dict) -> dict:
+    """The four refresh facts kept apart (see _SCHEDULED_SQL)."""
+    return {"last_attempted_refresh": {
+                "started_at": _iso(sched.get("latest_started") or sched.get("last_started")),
+                "completed_at": _iso(sched.get("latest_completed")),
+                "outcome": sched.get("latest_outcome"),
+                "failed_targets": list(sched.get("latest_failed_targets") or [])},
+            "last_successful_refresh_at": _iso(sched.get("last_ok")),
+            "last_complete_verified_refresh_at": _iso(sched.get("last_verified"))}
 
 
 def _iso(v):

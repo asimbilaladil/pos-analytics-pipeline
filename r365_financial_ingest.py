@@ -44,6 +44,7 @@ Exit contract:
 import argparse
 import datetime
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -60,7 +61,7 @@ ENV_FILE = os.environ.get("R365_ENV_FILE", "/etc/laynes/r365.env")
 RAW_DIR = os.environ.get("R365_FIN_RAW_DIR", "/var/lib/laynes/r365-financial/raw")
 LOCK_PATH = os.environ.get("R365_FIN_LOCK_PATH",
                            "/var/lib/laynes/r365-financial/state/ingest.lock")
-ORCHESTRATOR_VERSION = "r365_financial_ingest/1.0.0"
+ORCHESTRATOR_VERSION = "r365_financial_ingest/1.1.0"
 ACCOUNTS_PATH = "/financial/gl/accounts"
 SUMMARY_PATH = "/financial/expenses/summary"
 DETAIL_PATH = "/financial/expenses"
@@ -236,6 +237,32 @@ def archive(target, run_id, fetched_at, payloads):
 # ---------------------------------------------------------------------------
 # Targets
 # ---------------------------------------------------------------------------
+def deletion_evidence(target, run_id):
+    """-> callable(rows) writing every transaction line a refresh deletes (superseded
+    lines of re-issued transactions and lines of transactions the source no longer
+    reports), as the full stored rows, to a gzip JSON file next to the run's raw
+    archive (root 0600). Written INSIDE the period's database transaction: if the
+    run then fails, the file names a run whose row says FAILED and nothing was
+    deleted. A write failure fails the target, so nothing is ever deleted without
+    evidence."""
+    def write(rows):
+        d = os.path.join(RAW_DIR, target)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        path = os.path.join(d, f"run-{run_id}-{stamp}-deleted-lines.json.gz")
+        meta = json.dumps({"run_id": run_id, "target": target, "deleted_lines": len(rows),
+                           "orchestrator_version": ORCHESTRATOR_VERSION,
+                           "loader_version": L.LOADER_VERSION})
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh, gzip.GzipFile(fileobj=fh, mode="wb") as gz:
+            gz.write(b'{"meta": ' + meta.encode() + b', "rows": [')
+            gz.write(b", ".join(r.encode() for r in rows))
+            gz.write(b"]}\n")
+        return path
+    return write
+
+
 def _run_target(conn, run_id, work, log, label):
     """Run fetch+plan+write for one target; any failure marks the run FAILED
     and rolls back everything it wrote."""
@@ -326,13 +353,17 @@ def ingest_period(conn, src, fy, pn, calendar, verified_categories, batch_id, tr
 
     def work(fetch):
         plan = fetch_and_plan(fetch, run_id)
-        c = L.write_period(conn, run_id, plan, fetch, allow_mass_delete=allow_mass_delete)
+        c = L.write_period(conn, run_id, plan, fetch, allow_mass_delete=allow_mass_delete,
+                           evidence=deletion_evidence(label, run_id))
+        reissue = c["transaction_reissue"]
         return plan["status"], (
             f"{cal[0]}..{cal[1]} expense={c['expense'][0]} (changed {c['expense'][1]}, "
             f"deleted {c['expense'][2]}) no_activity={plan['no_activity_rows']} "
             f"candidates={c['candidates'][0]} account_period={c['account_period'][0]} "
             f"lines={plan['detail_lines']} txn={c['transactions'][0]} (changed "
-            f"{c['transactions'][1]}, deleted {c['transactions'][2]}, unapproved "
+            f"{c['transactions'][1]}, deleted {c['transactions'][2]} [superseded "
+            f"{reissue['superseded_lines_removed']} in {reissue['superseded_transactions']} "
+            f"re-issued txns], unapproved "
             f"{plan['transaction_stats']['unapproved']}) source={plan['source_data_status']}"
             + (f" unaccounted={plan['unaccounted_stores']}" if plan["unaccounted_stores"] else "")
             + (f" unmapped_locations={[u['name'] for u in plan['unmapped_locations']]}"
@@ -362,7 +393,8 @@ def ingest_history(conn, src, calendar, batch_id, trigger, dry_run, log):
 
     def work(fetch):
         plan = fetch_and_plan(fetch)
-        c = L.write_history(conn, run_id, plan, fetch)
+        c = L.write_history(conn, run_id, plan, fetch,
+                            evidence=deletion_evidence("HISTORY", run_id))
         return plan["status"], (f"lines={plan['detail_lines']} txn={c['transactions'][0]} "
                                 f"(changed {c['transactions'][1]}) account_months="
                                 f"{c['account_period'][0]} (changed {c['account_period'][1]}) "
