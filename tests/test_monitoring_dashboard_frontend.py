@@ -164,7 +164,8 @@ def overview(*, monitor_state="HEALTHY", data_tier="HEALTHY", hme_mon="HEALTHY",
                                           "FAILED": 0, "failed_24h": 0, "oldest_undelivered_at": None}},
             "states": ["HEALTHY", "PENDING", "DEGRADED", "UNKNOWN", "STALE", "FAILED"],
             "freshness": [fr("revel", "Revel POS", None), fr("hme", "HME drive-thru", "2026-11-22", True),
-                          fr("r365", "R365 operations", "2026-11-18")],
+                          {**fr("r365", "R365 operations", "2026-11-18"),
+                           "latest_provisional_date": "2026-11-24"}],
             "coverage": None if coverage is None else {
                 k: {"basis": "mapping", "as_of": T, "store_ids": ids, "stores": [{"id": i, "name": STORES.get(i, "LCF New Store")} for i in ids]}
                 for k, ids in (("revel", list(STORES)), ("hme", HME_MAPPED + ([99] if extra_store else [])),
@@ -397,6 +398,15 @@ async def main():
               await text(p, "[data-testid=verified-revel]") == "None in the monitored window")
         check("HME retry pending shown", "pending" in await p.locator('[data-source=hme]').inner_text())
         check("HME latest verified Nov 22", await text(p, "[data-testid=verified-hme]") == "Nov 22")
+        vr = await text(p, "[data-testid=verified-r365]")
+        check("R365 latest verified stays the verified week (Nov 18), provisional shown apart",
+              vr.startswith("Nov 18") and "provisional through Nov 24" in vr
+              and "not yet verified" in vr, vr)
+        check("R365 summary chip shows the provisional day separately",
+              "provisional Nov 24" in await text(p, "[data-testid=provisional-chip-r365]"))
+        check("no provisional line for sources without one",
+              await p.locator("[data-testid=provisional-hme]").count() == 0
+              and await p.locator("[data-testid=provisional-chip-hme]").count() == 0)
 
         # 5. acknowledgement -------------------------------------------------
         print("5. acknowledgement")

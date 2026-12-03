@@ -330,6 +330,11 @@ def _freshness(results: list[dict], source_rows: list[dict], now: datetime, cfg:
             "latest_checked_counts": dict(by_date[done]) if done else {},
             "latest_verified_date": verified,
             "latest_verified_label": labels.get(verified) if verified else None,
+            # R365 daily sync (migration 72): newest PROVISIONAL day, kept apart from
+            # latest_verified_date -- it never counts as verified.
+            "latest_provisional_date": ((src_row.get("detail") or {}).get("latest_provisional_date")
+                                        if src == "r365" and isinstance(src_row.get("detail"), dict)
+                                        else None),
             "retry_pending": retry,
             "pending": sorted(pending_titles)[:5],
         })
@@ -343,9 +348,12 @@ def daily_summary_text(store: Store, now: datetime, dashboard_url: str | None = 
     lines = ["Laynes Intelligence — Daily data readiness", f"As of {now:%Y-%m-%d %H:%M} UTC", ""]
     for s in ov["sources"]:
         c = s["counts"]
+        prov = (s.get("detail") or {}).get("latest_provisional_date") \
+            if s["source"] == "r365" and isinstance(s.get("detail"), dict) else None
         lines.append(f"{s['label']}: {s['state']} — ok {c.get('OK', 0)}, "
                      f"pending {c.get('PENDING', 0)}, failing {c.get('FAIL', 0)}"
-                     + (f"; last sync {s['last_success_at'][:16]}" if s["last_success_at"] else ""))
+                     + (f"; last sync {s['last_success_at'][:16]}" if s["last_success_at"] else "")
+                     + (f"; provisional through {prov}" if prov else ""))
     mon = ov["monitor"]
     lines.append(f"Monitor itself: {mon['state']}" + "".join(
         f"; {t} {v['state']}" for t, v in mon["tiers"].items() if v["state"] != "HEALTHY")

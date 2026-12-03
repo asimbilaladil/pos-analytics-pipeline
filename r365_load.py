@@ -7,7 +7,12 @@ module is the part that decides what is true:
   * plan_week()  -- PURE. Parses a payload into daily/weekly rows, assigns
                     day_status, grades completeness and reconciles daily sums
                     against the official weekly row. No I/O, fully testable.
-  * write_plan() -- idempotent UPSERT of a plan inside the caller's transaction.
+  * plan_provisional() -- PURE. The same validated plan restricted to the
+                    completed business days of a week the weekly job has not
+                    graded yet (daily sync). No official weekly row; never a grade.
+  * write_plan() -- idempotent UPSERT of a plan inside the caller's transaction,
+                    guarded: a daily load never touches a graded week, and a
+                    re-fetch never demotes a COMPLETE (verified) week to PARTIAL.
   * start_run() / finish_run() / fail_run() -- r365_ingest_run provenance.
 
 Rules enforced here (see migrations/54_r365_canonical.sql for the evidence):
@@ -33,13 +38,16 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), ov
 import psycopg2  # noqa: E402
 import psycopg2.extras  # noqa: E402
 
-LOADER_VERSION = "r365_load/1.0.0"
+LOADER_VERSION = "r365_load/1.1.0"
 # Approved canonical boundary. Earlier weeks exist live in R365 but are out of
 # scope; the DB CHECK constraints enforce the same date.
 BOUNDARY = datetime.date(2026, 8, 13)
 FORBIDDEN_KEYS = ("token", "password", "authorization", "cookie", "secret")
 
 STATUS_COMPLETE, STATUS_PARTIAL, STATUS_FAILED = "COMPLETE", "PARTIAL", "FAILED"
+# Daily sync (migration 72): days of a week the weekly job has not graded yet.
+STATUS_PROVISIONAL = "PROVISIONAL"
+GRADED = (STATUS_COMPLETE, STATUS_PARTIAL)
 DAY_NORMAL, DAY_CLOSED, DAY_PRE_OPENING = "NORMAL", "CLOSED", "PRE_OPENING"
 
 # (source key, column, kind). kind: money = required numeric, count = required
@@ -105,6 +113,18 @@ FLEET_ADDITIVE = [("netSales", "net_sales"), ("guestCount", "guest_count"),
 
 class SourceSchemaError(Exception):
     """The payload does not have the proven shape. Fail closed: load nothing."""
+
+
+class WeekAlreadyGraded(Exception):
+    """A provisional (daily) load was asked to write a week the weekly job has
+    already graded COMPLETE/PARTIAL. Graded weeks change only through the
+    weekly path; nothing is written."""
+
+
+class DowngradeRefused(Exception):
+    """A re-fetch would replace a COMPLETE (verified) week with an incomplete
+    or unreconciled one. The verified rows are kept, nothing is written, and the
+    run is recorded FAILED so the week shows latest_refresh_failed."""
 
 
 def parse_payload(raw):
@@ -350,6 +370,59 @@ def plan_week(payload, week_start, mapping):
     }
 
 
+def plan_provisional(payload, week_start, mapping, through):
+    """PURE: a validated plan for the COMPLETED days of an ungraded week.
+
+    through = the latest COMPLETED business day to load (the caller passes
+    Chicago yesterday). Every payload check of plan_week() applies unchanged
+    (shape, week, dates, duplicates, secrets, missing-day handling, mapping).
+    Then:
+      * only days <= through are kept: today's in-progress day and future days
+        are never loaded, even when the source already returns a row for them;
+      * no official weekly row: a week-to-date total is not the official week;
+      * status PROVISIONAL and reconciliation_ok None -- the daily-vs-weekly
+        reconciliation runs only when the weekly job grades the finished week;
+      * completeness is graded over the window week_start..through only.
+    """
+    week_end = week_end_for(week_start)
+    through = min(through, week_end)
+    if through < week_start:
+        raise ValueError(f"nothing to load: {through} is before week {week_start}")
+    plan = plan_week(payload, week_start, mapping)
+    rows = [r for r in plan["daily_rows"] if r["business_date"] <= through]
+    n_days = (through - week_start).days + 1
+    per_store = {}
+    for r in rows:
+        per_store[r["r365_store_id"]] = per_store.get(r["r365_store_id"], 0) + 1
+    expected = plan["expected_store_count"]
+    full = sum(1 for n in per_store.values() if n == n_days)
+    window_missing = [m for m in plan["source_missing_days"]
+                      if m["date"] and m["date"] <= through.isoformat()]
+    dates = [r["business_date"] for r in rows]
+    plan.update(
+        status=STATUS_PROVISIONAL,
+        daily_rows=rows,
+        weekly_rows=[],
+        stores_with_full_week=full,
+        missing_store_days=expected * n_days - len(rows),
+        source_complete=not window_missing and not plan["missing_stores"],
+        source_missing_days=window_missing,
+        source_min_date=min(dates) if dates else None,
+        source_max_date=max(dates) if dates else None,
+        reconciliation_ok=None,
+        reconciliation={"provisional": True, "through": through.isoformat(),
+                        "days_in_window": n_days,
+                        "rows_after_through_ignored": len(plan["daily_rows"]) - len(rows),
+                        "days_present_per_store": {plan["reconciliation"]["per_store"]
+                                                   .get(sid, {}).get("store", sid): n
+                                                   for sid, n in sorted(per_store.items())},
+                        "note": "week not graded: daily-vs-weekly reconciliation runs when "
+                                "the weekly job loads the finished week"},
+        through=through,
+    )
+    return plan
+
+
 # ---------------------------------------------------------------------------
 # Database side
 # ---------------------------------------------------------------------------
@@ -365,6 +438,29 @@ def load_mapping(cur):
                           active, opening_date FROM r365_store_mapping""")
     return {r[0]: {"r365_store_name": r[1], "establishment_id": r[2], "status": r[3],
                    "active": r[4], "opening_date": r[5]} for r in cur.fetchall()}
+
+
+def latest_graded_status(cur, week_start):
+    """COMPLETE / PARTIAL of the week's latest graded run, or None."""
+    cur.execute("""SELECT status FROM r365_ingest_run
+                    WHERE requested_week_start = %s AND status IN ('COMPLETE', 'PARTIAL')
+                    ORDER BY id DESC LIMIT 1""", (week_start,))
+    r = cur.fetchone()
+    return r[0] if r else None
+
+
+def _guard_week(cur, plan):
+    """Serialise writers of one week and refuse unsafe replacements."""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('r365_week:' || %s))",
+                (plan["week_start"].isoformat(),))
+    prev = latest_graded_status(cur, plan["week_start"])
+    if plan["status"] == STATUS_PROVISIONAL and prev is not None:
+        raise WeekAlreadyGraded(f"week {plan['week_start']} is already graded {prev}; "
+                                "the daily sync never writes a graded week")
+    if plan["status"] != STATUS_COMPLETE and prev == STATUS_COMPLETE:
+        raise DowngradeRefused(f"week {plan['week_start']} is COMPLETE (verified); the new "
+                               f"response is {plan['status']} -- verified rows kept, "
+                               "nothing written")
 
 
 def _jsonable(o):
@@ -442,6 +538,7 @@ def write_plan(conn, run_id, plan, fetch):
     """Upsert facts and close the run, in ONE transaction. Caller commits."""
     fetched_at = fetch["fetched_at"]
     with conn.cursor() as cur:
+        _guard_week(cur, plan)
         for u in plan["unmapped_stores"]:
             if u["mapping_status"] == "UNKNOWN":
                 cur.execute("""INSERT INTO r365_store_mapping

@@ -5,6 +5,8 @@
     venv/bin/python r365_weekly_ingest.py --week 2026-10-08   # one week
     venv/bin/python r365_weekly_ingest.py --backfill          # every week from the 2026-08-13 boundary
     venv/bin/python r365_weekly_ingest.py --dry-run           # fetch + validate, write nothing
+    venv/bin/python r365_weekly_ingest.py --daily --lock-wait 1800
+                                     # daily PROVISIONAL sync (r365-daily-ingest.timer)
 
 Weeks run Thursday -> Wednesday on the America/Chicago calendar. The target is
 computed ONLY from Chicago local time (zoneinfo), never from the host's UTC
@@ -13,6 +15,16 @@ date. A week is eligible once its Wednesday has fully passed in Chicago.
 The scheduled run re-fetches the latest TWO completed weeks: R365 values can
 be adjusted after first publication, and the overlap gives a one-week repair
 window without reloading history. Older weeks are never touched by it.
+
+Daily mode (--daily, 06:30 America/Chicago): loads the current week to date
+and re-fetches the latest DAILY_REFRESH_DAYS completed business days, as
+PROVISIONAL daily rows only. The source serves whole weeks, so each target week
+is fetched whole and cut at the last completed Chicago day (yesterday); today's
+in-progress day and future days are never loaded. A week the weekly job has
+already graded (COMPLETE/PARTIAL) is skipped: graded weeks change only through
+the weekly path, whose two-week overlap picks up later corrections. Daily never
+writes the official weekly row and never grades a week. Daily and weekly share
+one lock; daily waits up to --lock-wait seconds for it.
 
 Safety posture:
   * the token is read from /etc/laynes/r365.env (root, 0600) and only ever
@@ -23,11 +35,15 @@ Safety posture:
   * a schema surprise, wrong week, or empty source FAILS the week and loads
     nothing; missing stores/days make it PARTIAL, never zero rows.
 
-Exit contract:
+Exit contract (weekly / manual / backfill):
    0  every requested week COMPLETE
    1  at least one week FAILED (or a configuration error)
    2  no failure, but at least one week PARTIAL (incomplete or unreconciled)
   75  EX_TEMPFAIL: another run holds the lock
+Daily mode: 0 every target week loaded PROVISIONAL or skipped as already graded
+(a store-day the source has not posted yet is recorded in the run row and
+reported by the monitor, not an error); 1 a target FAILED; 75 lock not free
+within --lock-wait.
 """
 import argparse
 import datetime
@@ -47,7 +63,8 @@ CHICAGO = zoneinfo.ZoneInfo("America/Chicago")
 ENV_FILE = os.environ.get("R365_ENV_FILE", "/etc/laynes/r365.env")
 RAW_DIR = os.environ.get("R365_RAW_DIR", "/var/lib/laynes/r365/raw")
 LOCK_PATH = os.environ.get("R365_LOCK_PATH", "/var/lib/laynes/r365/state/ingest.lock")
-ORCHESTRATOR_VERSION = "r365_weekly_ingest/1.0.0"
+ORCHESTRATOR_VERSION = "r365_weekly_ingest/1.1.0"
+DAILY_REFRESH_DAYS = 3        # re-fetch the latest three completed business days
 ENDPOINT = "/weekly-data"
 MAX_ATTEMPTS = int(os.environ.get("R365_MAX_ATTEMPTS", "3"))
 BACKOFF_SECONDS = [0, 30, 120]
@@ -83,6 +100,24 @@ def scheduled_targets(today):
     """The latest two completed weeks, oldest first, inside the boundary."""
     last = latest_completed_week_start(today)
     return [w for w in (last - datetime.timedelta(days=7), last) if w >= L.BOUNDARY]
+
+
+def daily_targets(today, refresh_days=DAILY_REFRESH_DAYS):
+    """[(week_start, through)] for the daily sync, oldest first.
+
+    through = the last completed Chicago business day (yesterday) clipped to the
+    week. Window = the current week to date plus the latest refresh_days
+    completed days, which on Thursday-Saturday reaches into the previous week.
+
+    Thursday 2026-12-03 -> [(11-26, 12-02)]           (current week has no completed day)
+    Friday   2026-12-04 -> [(11-26, 12-02), (12-03, 12-03)]
+    Monday   2026-12-07 -> [(12-03, 12-06)]
+    """
+    yesterday = today - datetime.timedelta(days=1)
+    first = min(L.week_start_for(yesterday), yesterday - datetime.timedelta(days=refresh_days - 1))
+    weeks = sorted({L.week_start_for(first + datetime.timedelta(days=i))
+                    for i in range((yesterday - first).days + 1)})
+    return [(w, min(yesterday, L.week_end_for(w))) for w in weeks if w >= L.BOUNDARY]
 
 
 def backfill_targets(today, start=None, end=None):
@@ -225,6 +260,10 @@ def ingest_week(conn, base, token, week_start, trigger, batch_id, dry_run=False,
         L.fail_run(conn, run_id, "SOURCE_SCHEMA", str(e), fetch)
         log(f"run {run_id} week {week_start} FAILED SOURCE_SCHEMA: {e}")
         return L.STATUS_FAILED
+    except L.DowngradeRefused as e:
+        L.fail_run(conn, run_id, "DOWNGRADE_REFUSED", str(e), fetch)
+        log(f"run {run_id} week {week_start} FAILED DOWNGRADE_REFUSED: {e}")
+        return L.STATUS_FAILED
     except Exception as e:  # noqa: BLE001 -- the run row must never stay RUNNING
         L.fail_run(conn, run_id, "LOAD_ERROR", f"{type(e).__name__}: {e}", fetch)
         log(f"run {run_id} week {week_start} FAILED LOAD_ERROR: {type(e).__name__}: {e}")
@@ -245,6 +284,86 @@ def ingest_week(conn, base, token, week_start, trigger, batch_id, dry_run=False,
     return plan["status"]
 
 
+def ingest_provisional(conn, base, token, week_start, through, batch_id, dry_run=False,
+                       log=print):
+    """Daily sync of one ungraded week, days week_start..through. Returns
+    PROVISIONAL, FAILED or SKIPPED (week already graded by the weekly job)."""
+    with conn.cursor() as cur:
+        graded = L.latest_graded_status(cur, week_start)
+        mapping = L.load_mapping(cur)
+    conn.rollback()
+    if graded:
+        log(f"week {week_start} already graded {graded} by the weekly job: skipped "
+            "(graded weeks change only through the weekly path)")
+        return "SKIPPED"
+    if dry_run:
+        f = fetch_week(base, token, week_start)
+        plan = L.plan_provisional(L.parse_payload(f["raw"]), week_start, mapping, through)
+        log(f"[dry-run] {week_start}..{through} PROVISIONAL daily={len(plan['daily_rows'])} "
+            f"missing_store_days={plan['missing_store_days']} fetch={f['fetch_seconds']}s")
+        return L.STATUS_PROVISIONAL
+
+    run_id = L.start_run(conn, week_start, "daily", batch_id)
+    fetch = {}
+    try:
+        f = fetch_week(base, token, week_start)
+        fetched_at = datetime.datetime.now(datetime.timezone.utc)
+        path, digest = archive(f["raw"], run_id, week_start, fetched_at, f["http_status"])
+        fetch = {"http_status": f["http_status"], "fetch_seconds": f["fetch_seconds"],
+                 "payload_sha256": digest, "raw_archive_path": path, "fetched_at": fetched_at}
+        try:
+            payload = L.parse_payload(f["raw"])
+        except ValueError as e:
+            raise L.SourceSchemaError(f"response is not JSON: {e}") from None
+        plan = L.plan_provisional(payload, week_start, mapping, through)
+        counts = L.write_plan(conn, run_id, plan, fetch)
+        conn.commit()
+    except FetchError as e:
+        L.fail_run(conn, run_id, e.code, str(e), {**fetch, "http_status": e.http_status})
+        log(f"run {run_id} week {week_start} daily FAILED {e.code}: {e}")
+        return L.STATUS_FAILED
+    except L.WeekAlreadyGraded as e:
+        L.fail_run(conn, run_id, "WEEK_ALREADY_GRADED", str(e), fetch)
+        log(f"run {run_id} week {week_start} daily FAILED WEEK_ALREADY_GRADED: {e}")
+        return L.STATUS_FAILED
+    except L.SourceSchemaError as e:
+        L.fail_run(conn, run_id, "SOURCE_SCHEMA", str(e), fetch)
+        log(f"run {run_id} week {week_start} daily FAILED SOURCE_SCHEMA: {e}")
+        return L.STATUS_FAILED
+    except Exception as e:  # noqa: BLE001 -- the run row must never stay RUNNING
+        L.fail_run(conn, run_id, "LOAD_ERROR", f"{type(e).__name__}: {e}", fetch)
+        log(f"run {run_id} week {week_start} daily FAILED LOAD_ERROR: {type(e).__name__}: {e}")
+        return L.STATUS_FAILED
+    log(f"run {run_id} week {week_start} daily PROVISIONAL through {through} "
+        f"stores={plan['mapped_observed_count']}/{plan['expected_store_count']} "
+        f"full_to_date={plan['stores_with_full_week']} "
+        f"missing_store_days={plan['missing_store_days']} "
+        f"daily={counts['daily_upserted']} (changed {counts['daily_changed']}) "
+        f"ignored_after_through={plan['reconciliation']['rows_after_through_ignored']} "
+        f"fetch={fetch['fetch_seconds']}s"
+        + (f" source_missing={[(m['location'], m['date']) for m in plan['source_missing_days']]}"
+           if plan["source_missing_days"] else ""))
+    for w in plan["schema_warnings"]:
+        log(f"  warning: {w}")
+    return L.STATUS_PROVISIONAL
+
+
+def acquire_lock(path, wait_seconds=0, sleep=time.sleep, clock=time.monotonic):
+    """flock, retrying for up to wait_seconds. Returns the open file or None."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fh = open(path, "w")
+    deadline = clock() + max(0, wait_seconds)
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if clock() >= deadline:
+                fh.close()
+                return None
+            sleep(min(15, max(0.1, deadline - clock())))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     g = ap.add_mutually_exclusive_group()
@@ -254,10 +373,17 @@ def main(argv=None):
                    help="ingest every completed week from --from (default: boundary)")
     ap.add_argument("--from", dest="start", type=datetime.date.fromisoformat)
     ap.add_argument("--to", dest="end", type=datetime.date.fromisoformat)
+    g.add_argument("--daily", action="store_true",
+                   help="PROVISIONAL daily sync: current week to date + latest "
+                        f"{DAILY_REFRESH_DAYS} completed days, ungraded weeks only")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--lock-wait", type=int, default=0, metavar="SECONDS",
+                    help="wait up to SECONDS for the shared ingest lock (default: no wait)")
     args = ap.parse_args(argv)
 
     today = chicago_today()
+    if args.daily:
+        return run_daily(today, args.dry_run, args.lock_wait)
     if args.week:
         targets, trigger = [args.week], "manual"
     elif args.backfill:
@@ -272,11 +398,8 @@ def main(argv=None):
         print("no eligible weeks")
         return EXIT_OK
 
-    os.makedirs(os.path.dirname(LOCK_PATH), mode=0o700, exist_ok=True)
-    lock = open(LOCK_PATH, "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    lock = acquire_lock(LOCK_PATH, args.lock_wait)
+    if lock is None:
         print("another R365 ingest holds the lock; exiting")
         return EXIT_LOCKED
 
@@ -300,6 +423,33 @@ def main(argv=None):
     if L.STATUS_PARTIAL in results:
         return EXIT_PARTIAL
     return EXIT_OK
+
+
+def run_daily(today, dry_run=False, lock_wait=0):
+    targets = daily_targets(today)
+    if not targets:
+        print("no eligible days")
+        return EXIT_OK
+    lock = acquire_lock(LOCK_PATH, lock_wait)
+    if lock is None:
+        print(f"another R365 ingest held the lock for {lock_wait}s; exiting")
+        return EXIT_LOCKED
+    try:
+        base, token = read_env_file()
+    except (OSError, FetchError) as e:
+        print(f"configuration error: {e}")
+        return EXIT_FAILED
+    batch_id = uuid.uuid4().hex
+    print(f"{ORCHESTRATOR_VERSION} batch={batch_id} trigger=daily chicago_today={today} "
+          f"targets={[(w.isoformat(), t.isoformat()) for w, t in targets]}")
+    conn = L.connect()
+    try:
+        results = [ingest_provisional(conn, base, token, w, t, batch_id, dry_run)
+                   for w, t in targets]
+    finally:
+        conn.close()
+        lock.close()
+    return EXIT_FAILED if L.STATUS_FAILED in results else EXIT_OK
 
 
 if __name__ == "__main__":

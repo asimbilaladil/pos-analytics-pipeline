@@ -142,6 +142,11 @@ DEFAULTS: dict = {
         "financial_refresh_max_age_hours": 30,   # == r365_financial_freshness.MAX_REFRESH_AGE_HOURS
         "financial_timer": "r365-financial-ingest.timer",
         "financial_lookback_periods": 2,
+        # Daily PROVISIONAL sales & labour sync (r365-daily-ingest.timer, 06:30
+        # Chicago). Judged only once that timer is installed.
+        "daily_timer": "r365-daily-ingest.timer",
+        "daily_max_age_hours": 30,     # a daily run must have finished this recently
+        "daily_max_lag_days": 2,       # newest loaded day may trail Chicago yesterday by this much
     },
     "chat": {
         "error_window_minutes": 60,
@@ -365,6 +370,10 @@ def validate(cfg: dict) -> None:
         raise ValueError("r365: need 1 <= financial_refresh_grace_days <= financial_repair_window_days <= 120")
     if not (1 <= int(r["financial_refresh_max_age_hours"]) <= 24 * 14):
         raise ValueError("r365.financial_refresh_max_age_hours must be 1..336")
+    if not (1 <= int(r["daily_max_age_hours"]) <= 24 * 7):
+        raise ValueError("r365.daily_max_age_hours must be 1..168")
+    if not (0 <= int(r["daily_max_lag_days"]) <= 14):
+        raise ValueError("r365.daily_max_lag_days must be 0..14")
     n = cfg["notify"]
     if not (1 <= int(n["max_attempts"]) <= 20):
         raise ValueError("notify.max_attempts must be 1..20")
