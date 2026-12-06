@@ -32,7 +32,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), ov
 import psycopg2  # noqa: E402
 import psycopg2.extras  # noqa: E402
 
-LOADER_VERSION = "hme_load/1.7.0"
+LOADER_VERSION = "hme_load/1.8.0"
 RAW_DIR = os.environ.get("HME_RAW_DIR", "/var/lib/laynes/hme/raw")
 FORBIDDEN_KEYS = ("token", "id_token", "ctx_token", "cookie", "password", "authorization")
 
@@ -64,6 +64,12 @@ def scope_doc(doc, stores):
     od = d["facts"].get("outliers_daily") or []
     if tots.get("outliers_daily") and "car_departures" in tots["outliers_daily"]:
         tots["outliers_daily"]["car_departures"] = sum(r.get("car_departures") or 0 for r in od)
+    q = d.get("quarantined_facts") or {}
+    for k in list(q):
+        q[k] = [r for r in (q[k] or []) if str(r.get("hme_store_number")) in keep]
+    if "store_validation" in d:
+        d["store_validation"] = [v for v in (d.get("store_validation") or [])
+                                 if str(v.get("hme_store_number")) in keep]
     c = dict(d.get("completeness") or {})
     c["missing_verified_detail"] = [m for m in (c.get("missing_verified_detail") or [])
                                     if str(m.get("hme_store_number")) in keep]
@@ -105,6 +111,55 @@ def drop_empty_rows(doc):
     return dropped
 
 
+def unverified_datasets(doc):
+    """{hme_store_number: [validation records]} from the extractor's
+    store_validation (hme_querydata >= 1.9.0). Only UNVERIFIED goal datasets
+    whose rows were actually quarantined count: a record without its quarantined
+    row (or a quarantined row without a record) is inconsistent and refused by
+    validate_store_validation()."""
+    out = {}
+    for v in doc.get("store_validation") or []:
+        out.setdefault(str(v.get("hme_store_number")), []).append(v)
+    return out
+
+
+def validate_store_validation(doc):
+    """Fail closed on a malformed per-store validation section. Returns the
+    HME store numbers whose goal observation was quarantined."""
+    sv = doc.get("store_validation")
+    q = (doc.get("quarantined_facts") or {})
+    if sv is None and not q:
+        return set()                       # extractor < 1.9.0: nothing to validate
+    if not isinstance(sv, list):
+        raise LoadAborted("store_validation is not a list; refusing to load")
+    unknown_q = set(q) - {"goal_observations"}
+    if unknown_q:
+        raise LoadAborted(f"quarantined fact set(s) {sorted(unknown_q)} are not supported; "
+                          f"refusing to load")
+    qrows = q.get("goal_observations") or []
+    qstores = [str(r.get("hme_store_number")) for r in qrows]
+    if len(qstores) != len(set(qstores)):
+        raise LoadAborted("duplicate quarantined goal rows for one store; refusing to load")
+    named = set()
+    for v in sv:
+        if not isinstance(v, dict) or v.get("dataset") != "goal_observations" \
+                or v.get("status") != "UNVERIFIED" or not v.get("reason_code"):
+            raise LoadAborted(f"unsupported store_validation entry {v!r}; refusing to load")
+        named.add(str(v.get("hme_store_number")))
+    if named != set(qstores):
+        raise LoadAborted(f"store_validation names {sorted(named)} but quarantined goal rows "
+                          f"are for {sorted(set(qstores))}; refusing to load")
+    goal_left = {str(r["hme_store_number"]) for r in doc["facts"].get("goal_observations") or []}
+    if named & goal_left:
+        raise LoadAborted(f"store(s) {sorted(named & goal_left)} are both quarantined and "
+                          f"present in goal_observations; refusing to load")
+    pa = {str(r["hme_store_number"]) for r in doc["facts"].get("store_daily") or []}
+    if named - pa:
+        raise LoadAborted(f"quarantined goal store(s) {sorted(named - pa)} have no Performance "
+                          f"Analysis row; refusing to load")
+    return named
+
+
 def grade_stores(doc, mapping, establishments, recon):
     """One result per Laynes establishment: SUCCESS / PARTIAL / SKIPPED / FAILED.
 
@@ -112,6 +167,12 @@ def grade_stores(doc, mapping, establishments, recon):
     establishments: [establishment_id] -- every Laynes store
     recon: the reconcile() detail for the day.
     Pure: no database access, so the policy is testable on its own.
+
+    A store whose goal observation the extractor quarantined (store_validation)
+    is PARTIAL / GOAL_UNVERIFIED when everything else about it passed: its PA,
+    Trend and Outliers rows load and are preserved, but it is never SUCCESS, so
+    the trust view never serves it as VERIFIED. Any other problem at the same
+    store (a missing fact set, a failed check) takes precedence.
     """
     present = {fs: {str(r["hme_store_number"]) for r in (doc["facts"].get(fs) or [])}
                for fs in FACT_SETS}
@@ -131,6 +192,7 @@ def grade_stores(doc, mapping, establishments, recon):
     verified = {m["revel_establishment_id"]: m for m in mapping
                 if (m["mapping_status"] or "").upper() == "VERIFIED"
                 and m["revel_establishment_id"] is not None}
+    validation = unverified_datasets(doc)
     out = []
     for est in sorted(establishments):
         m = verified.get(est)
@@ -147,16 +209,30 @@ def grade_stores(doc, mapping, establishments, recon):
                         "status": "FAILED", "reason_code": reason,
                         "detail": {"extractor_reason": missing_detail.get(sn)}})
             continue
-        lacking = [fs for fs in FACT_SETS if fs not in have]
+        quarantined = validation.get(sn) or []
+        lacking = [fs for fs in FACT_SETS if fs not in have
+                   and not (fs == "goal_observations" and quarantined)]
         if lacking:
+            det = {"missing_fact_sets": lacking}
+            if quarantined:
+                det["unverified_datasets"] = quarantined
             out.append({"revel_establishment_id": est, "hme_store_number": sn,
                         "status": "PARTIAL", "reason_code": "FACT_SET_MISSING",
-                        "detail": {"missing_fact_sets": lacking}})
+                        "detail": det})
         elif sn in per_store_mismatch or day_failed:
+            det = {"store_check_failed": sn in per_store_mismatch,
+                   "day_checks_failed": day_failed}
+            if quarantined:
+                det["unverified_datasets"] = quarantined
             out.append({"revel_establishment_id": est, "hme_store_number": sn,
                         "status": "PARTIAL", "reason_code": "RECONCILIATION_MISMATCH",
-                        "detail": {"store_check_failed": sn in per_store_mismatch,
-                                   "day_checks_failed": day_failed}})
+                        "detail": det})
+        elif quarantined:
+            out.append({"revel_establishment_id": est, "hme_store_number": sn,
+                        "status": "PARTIAL", "reason_code": "GOAL_UNVERIFIED",
+                        "detail": {"store_check_failed": False, "day_checks_failed": [],
+                                   "metrics_checks_passed": True,
+                                   "unverified_datasets": quarantined}})
         else:
             out.append({"revel_establishment_id": est, "hme_store_number": sn,
                         "status": "SUCCESS", "reason_code": "OK", "detail": None})
@@ -448,6 +524,46 @@ def apply_goal_observation(cur, obs, obs_date, run_id):
     return _close_and_open(cur, sn, obs_date, vals, run_id)
 
 
+TRUST_VIEW = "v_hme_store_day_trust_llm"
+
+
+def protect_verified(cur, business_date, store_results, run_id):
+    """Store-days that already hold VERIFIED figures are never overwritten by a
+    run whose own result for that store is not SUCCESS. Their result in
+    `store_results` is replaced IN PLACE by SKIPPED / VERIFIED_KEPT (the
+    would-be grade is kept in the detail) and their HME store numbers are
+    returned so the caller writes nothing for them. Fails closed: without the
+    trust view nothing can be proven verified, so the load is refused."""
+    cur.execute("SELECT to_regclass(%s)", (TRUST_VIEW,))
+    if cur.fetchone()[0] is None:
+        raise LoadAborted(f"{TRUST_VIEW} is missing; cannot protect VERIFIED rows")
+    cur.execute(f"""SELECT t.establishment_id, d.run_id
+                      FROM {TRUST_VIEW} t
+                      JOIN hme_store_mapping m
+                        ON m.revel_establishment_id = t.establishment_id
+                       AND m.active AND m.mapping_status = 'VERIFIED'
+                      JOIN hme_store_daily d
+                        ON d.hme_store_number = m.hme_store_number
+                       AND d.business_date = t.business_date
+                     WHERE t.business_date = %s AND t.trust_status = 'VERIFIED'""",
+                (business_date,))
+    verified = {est: rid for est, rid in cur.fetchall()}
+    kept = set()
+    for r in store_results:
+        est = r["revel_establishment_id"]
+        if r["status"] in ("SUCCESS", "SKIPPED") or est not in verified:
+            continue
+        if r["status"] == "FAILED":
+            continue                     # FAILED writes nothing anyway
+        kept.add(str(r["hme_store_number"]))
+        r["detail"] = {"kept_verified_run_id": verified[est], "this_run_id": run_id,
+                       "this_run_grade": {"status": r["status"],
+                                          "reason_code": r["reason_code"],
+                                          "detail": r["detail"]}}
+        r["status"], r["reason_code"] = "SKIPPED", "VERIFIED_KEPT"
+    return kept
+
+
 def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None):
     """Load one extracted day.
 
@@ -480,9 +596,17 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
     payload_stores = set()
     for rows in doc["facts"].values():
         payload_stores |= {str(r["hme_store_number"]) for r in rows}
+    # Quarantined rows are evidence, not facts -- but they came from the same
+    # source, so they must pass the same tenant check.
+    security_stores = set(payload_stores)
+    for rows in (doc.get("quarantined_facts") or {}).values():
+        security_stores |= {str(r.get("hme_store_number")) for r in (rows or [])}
+    for v in doc.get("store_validation") or []:
+        if isinstance(v, dict):
+            security_stores.add(str(v.get("hme_store_number")))
 
     # --- SECURITY: an unexpected store is widening and is always fatal ------
-    unknown = sorted(payload_stores - known)
+    unknown = sorted(security_stores - known)
     if unknown:
         raise LoadAborted(
             f"{len(unknown)} store(s) not in hme_store_mapping -> {unknown[:10]}; "
@@ -498,7 +622,11 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
             raise LoadAborted(f"store scope {bad} is not an active VERIFIED HME mapping; "
                               f"refusing a store-scoped load")
         absent = [s for s in scope if s not in payload_stores]
-        if absent:
+        # A multi-store scope (gap sweep) loads the stores that DID return; an
+        # absent one is graded FAILED like any missing store (it must still be
+        # explained by the extractor, see below). A scope whose every store is
+        # absent writes nothing.
+        if absent and len(absent) == len(scope):
             raise StoreNotInExtract(
                 f"scoped store(s) {absent} returned no rows for {date}; nothing written")
         doc = scope_doc(doc, scope)
@@ -558,6 +686,9 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
     if scope:
         completeness["store_scope"] = scope
 
+    # Per-store validation (extractor >= 1.9.0) must be internally consistent.
+    quarantined_goal_stores = validate_store_validation(doc)
+
     # The extractor's own freshness verdict is honoured here too: an incomplete
     # day must never be written as if it were final.
     if doc.get("freshness_ok") is False:
@@ -608,6 +739,28 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
         + ((scope,) if scope else ()))
     run_id = cur.fetchone()[0]
 
+    # --- per-store grades, decided BEFORE anything is written ----------------
+    cur.execute("SELECT id FROM establishments")
+    est_ids = [r[0] for r in cur.fetchall()]
+    if scope:
+        # Results only for the scoped stores' establishments: no row is written
+        # for any other store, so their latest per-store status is untouched.
+        est_ids = [m["revel_establishment_id"] for m in mapping
+                   if m["revel_establishment_id"] is not None]
+    store_results = grade_stores(doc, mapping, est_ids, recon)
+
+    # --- never replace VERIFIED figures with figures that did not verify -----
+    kept = protect_verified(cur, date, store_results, run_id)
+    if kept:
+        recon["warnings"].append(
+            "kept previously VERIFIED figures (not overwritten by this run) for HME "
+            f"store(s) {sorted(kept)}")
+    if quarantined_goal_stores:
+        recon["warnings"].append(
+            "goal observation quarantined by the extractor (goal counts do not match "
+            f"Performance Analysis) for HME store(s) {sorted(quarantined_goal_stores)}; "
+            "their figures load as PARTIAL, never VERIFIED")
+
     trend = {r["hme_store_number"]: r for r in doc["facts"].get("trend_store_daily", [])}
     written = 0
 
@@ -618,7 +771,8 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
                 (trend.get(r["hme_store_number"]) or {}).get("total_cars"),
                 (trend.get(r["hme_store_number"]) or {}).get("avg_time_seconds"),
                 r["hme_store_name_seen"], run_id)
-               for r in doc["facts"].get("store_daily", [])]
+               for r in doc["facts"].get("store_daily", [])
+               if str(r["hme_store_number"]) not in kept]
     psycopg2.extras.execute_batch(cur, """
         INSERT INTO hme_store_daily (hme_store_number, business_date, total_orders,
             regular_orders, disastrous_orders, disastrous_pct, lane_total_avg_seconds,
@@ -644,7 +798,8 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
                 r["total_outliers"], r["outlier_pct"], r["pull_in_pct"], r["pull_out_pct"],
                 r["max_over_delete_pct"], r["discard_pct"], r["manual_delete_pct"],
                 r["hme_store_name_seen"], run_id)
-               for r in doc["facts"].get("outliers_daily", [])]
+               for r in doc["facts"].get("outliers_daily", [])
+               if str(r["hme_store_number"]) not in kept]
     psycopg2.extras.execute_batch(cur, """
         INSERT INTO hme_outliers_daily (hme_store_number, business_date, all_car_records,
             car_departures, total_outliers, outlier_pct, pull_in_pct, pull_out_pct,
@@ -671,6 +826,8 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
     obs_date = datetime.date.fromisoformat(date)
     goal_failed = goal_d_failed_stores(recon)
     for r in doc["facts"].get("goal_observations", []):
+        if str(r["hme_store_number"]) in kept:
+            continue
         if str(r["hme_store_number"]) in goal_failed:
             outcome = reject_goal_observation(cur, r, obs_date, run_id)
             goal_stats["rejected_failed_check"] += 1
@@ -692,14 +849,6 @@ def load(doc, conn, dry_run=False, allow_partial_stores=False, only_stores=None)
     #   reconciliation_ok = false -> 'partial'
     # (Previously both branches returned 'succeeded' -- a no-op conditional that
     # let the 2026-09-16 Trend/PA divergence be recorded as a clean success.)
-    cur.execute("SELECT id FROM establishments")
-    est_ids = [r[0] for r in cur.fetchall()]
-    if scope:
-        # Results only for the scoped stores' establishments: no row is written
-        # for any other store, so their latest per-store status is untouched.
-        est_ids = [m["revel_establishment_id"] for m in mapping
-                   if m["revel_establishment_id"] is not None]
-    store_results = grade_stores(doc, mapping, est_ids, recon)
     psycopg2.extras.execute_batch(cur, """
         INSERT INTO hme_store_ingest_result (run_id, business_date, revel_establishment_id,
             hme_store_number, status, reason_code, detail)
