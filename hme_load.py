@@ -56,14 +56,22 @@ def scope_doc(doc, stores):
     for k in list(d["facts"]):
         d["facts"][k] = [r for r in d["facts"][k] if str(r["hme_store_number"]) in keep]
     tots = d.get("source_totals") or {}
+
+    def _strict_sum(rows, col):
+        # A missing store value makes the recomputed total unknown (None), never
+        # a smaller number: the day-level check then fails closed instead of
+        # comparing against a total that silently treated "missing" as 0.
+        vals = [r.get(col) for r in rows]
+        return None if any(v is None for v in vals) else sum(vals)
+
     sd = d["facts"].get("store_daily") or []
     if tots.get("store_daily"):
         for col in ("total_orders", "regular_orders", "disastrous_orders"):
             if col in tots["store_daily"]:
-                tots["store_daily"][col] = sum(r.get(col) or 0 for r in sd)
+                tots["store_daily"][col] = _strict_sum(sd, col)
     od = d["facts"].get("outliers_daily") or []
     if tots.get("outliers_daily") and "car_departures" in tots["outliers_daily"]:
-        tots["outliers_daily"]["car_departures"] = sum(r.get("car_departures") or 0 for r in od)
+        tots["outliers_daily"]["car_departures"] = _strict_sum(od, "car_departures")
     q = d.get("quarantined_facts") or {}
     for k in list(q):
         q[k] = [r for r in (q[k] or []) if str(r.get("hme_store_number")) in keep]

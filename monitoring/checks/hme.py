@@ -427,7 +427,7 @@ def _day_failure(failed_runs, day_att):
         return ("extract_refused", "HME extract refused by validation for the day",
                 "extract refused: " + (", ".join(flags) if flags else "source not fresh"))
     return ("ingestion_failed", "HME ingestion failed for the day",
-            f"{len(failed_runs)} failed run(s); {warn[:160] or 'no detail'}")
+            f"{len(failed_runs)} failed run(s); {warn[:260] or 'no detail'}")
 
 
 def _recovery_status(day_att, hme_store):

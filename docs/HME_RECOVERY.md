@@ -2,7 +2,8 @@
 
 Pipeline: `hme_load` 1.8.0, `hme_daily_ingest` 1.5.0, `hme_reconciliation_retry` 1.2.0,
 `hme_gap_sweep` 1.0.0, migration 73.
-Downloader: `hme_querydata` 1.9.0 (asimbilaladil/hme-report-downloader).
+Downloader: `hme_querydata` 1.10.0 (asimbilaladil/hme-report-downloader): 1.9.0 store-level goal
+validation + 1.10.0 Outliers report format change.
 
 ## Why
 
@@ -33,6 +34,53 @@ missing data in the other ten stores, which reconciled exactly. It is not proven
 timing either. No later capture exists, because nothing re-extracted the dates. So the
 design does **not** pick a winner: the goal data is untrusted, the PA figures are kept but
 not served as final, and the store is re-extracted later, with bounded attempts.
+
+## 2026-12-06 onward: HME changed the Outliers report
+
+From 2026-12-06 every daily run failed again, for a **different** reason:
+- `MANDATORY REPORT FAILED: outliers-client: ambiguous structure: both old and new
+  naming present`, followed by extractor rc=1, no facts and a failed run.
+- Runs 638–640 (12-06..12-08) were recorded that way.
+- 12-09 has **no run row at all**. Attempts 1–2 failed the same way; attempt 3 hung
+  until the orchestrator's 30-minute `subprocess` timeout. The uncaught
+  `TimeoutExpired` then killed the job before it could record anything.
+
+**What HME changed.** Taken from a read-only structural probe on 2026-12-10 plus the
+real captures:
+- The Outliers report moved its date control to the renamed model: a `Dim_Date[Date]`
+  slicer on the "Outliers CD" page, where it used to be a `Date_Table[Date]`
+  report filter.
+- User scope moved to `Dim_User_Info[User_EmailAddress]`.
+- The fact table kept its old name, `Device Event Statistics`.
+- In the queries:
+  - the store number is now `Store_Number`;
+  - the store name comes from `DIM_Stores.Store_Name`;
+  - the breakdown percentages are renamed `%1`. Verified on real data: each is
+    component count / All Car Records, the same definition as before.
+- Performance Analysis, Trend and Multi did not change.
+
+The downloader's detector correctly refused the unknown old/new mix. What was missing
+was a supported, validated reading of this specific shape. Downloader 1.10.0 adds one,
+for this report only. See the downloader README, "Outliers report format change".
+
+**Pipeline changes for this incident**
+- `run_extractor` catches the timeout. The run is recorded as failed with
+  `extractor rc=124 (timed out after 1800s, login ok|not confirmed)`. After a
+  confirmed login it is recoverable; without one it counts against the login guard.
+- A failed run's reason now carries the extractor's own refusal line (for example
+  `MANDATORY REPORT FAILED: outliers-client: ...`), so the day incident names the
+  failed rule.
+- The store-scoped total recomputation treats a missing value as unknown, never 0.
+
+**Evidence (isolated, no production change).**
+- Real captures of 2026-12-04..09 were taken on 2026-12-10 with ONE supervised
+  read-only login: no facts written to `/var/lib/laynes/hme/raw`, nothing loaded.
+- They are replayed by `tests/test_hme_outliers_recovery.py` through the
+  downloader's `build_document()` and this loader, in the isolated database. Results
+  are in the "Backfill plan" table below.
+- Automatic recovery does **not** pick up 12-06..08 (rc=1 is `MANUAL` by design: it
+  needed a code change). They are recovered by the supervised backfill in the
+  runbook. 12-09 (no run row) plans `NETWORK`.
 
 ## What changes
 
@@ -124,9 +172,9 @@ Undated captures, coverage gaps and every tenant guard are unchanged.
 
 | Pipeline | Downloader | Result |
 |---|---|---|
-| old (88e4107) | old (28db02c) | today: one store's goal excess refuses the day |
+| old (88e4107) | old (28db02c) | today: one store's goal excess refuses the day; since 2026-12-06 **every** day is refused at the Outliers report |
 | **new** | old | as today for extraction; plus audit, login guard and VERIFIED protection |
-| old | **new** | safe: a quarantined store has no goal row, so the old loader grades it PARTIAL / FACT_SET_MISSING (never VERIFIED; tested). rc 6/7 are still retried 3× by the old loop, as rc 1 is today |
+| old | **new** | safe: a quarantined store has no goal row, so the old loader grades it PARTIAL / FACT_SET_MISSING (never VERIFIED; tested). The new-format Outliers extract loads identically through the old loader (tested on real 12-09). rc 6/7 are still retried 3× by the old loop, as rc 1 is today |
 | **new** | **new** | full behaviour |
 
 **Deployment order: migration 73 → pipeline → downloader.**
@@ -161,47 +209,88 @@ Do not start inside 05:25–06:45, 10:10–10:45 or 12:40–13:15 Chicago.
      (VERIFIED-only).
    - The HME timers run from the release checkout, so the next 05:30 run uses 1.5.0.
 4. **Downloader**: `git -C /opt/hme-report-downloader merge --ff-only <downloader merge>`. The
-   `.venv` is untouched. Run `tools/test_store_level_validation.py` and
-   `tools/test_goal_consistency.py` there.
-5. **Single-date controlled test, 2026-12-04** (one login):
-   - `venv/bin/python hme_gap_sweep.py --plan` (read-only): expect 12-04 and 12-05 `NETWORK`.
-   - `venv/bin/python hme_backfill.py --start 2026-12-04 --end 2026-12-04 --max-attempts 1`
-   - **Expect:**
-     - 10 stores VERIFIED;
-     - Shepherd either VERIFIED (if HME's goal visual now matches PA) or `PARTIAL /
-       GOAL_UNVERIFIED` with the counts;
-     - one `hme_extract_attempt` row (trigger backfill);
-     - other dates' hashes unchanged.
-   - Stop if anything else happens.
-6. **2026-12-05**: the same, one date.
-7. **Retry recovery**:
-   - `systemctl edit hme-reconciliation-retry.service` → `Environment=HME_RETRY_RECOVERY=1`,
-     then `daemon-reload`.
-   - Watch one 10:15 run.
-8. **Gap sweep**:
-   - Install `systemd/hme-gap-sweep.{service,timer}` into `/etc/systemd/system`. Do not
-     enable it yet.
-   - Run `systemctl start hme-gap-sweep.service` once, supervised, and read
-     `gap-sweep-<date>.log`.
-   - Then `systemctl enable --now hme-gap-sweep.timer`. It must read 18:45 UTC in CST.
-   - Add `"hme-gap-sweep" = "HIGH"` to `[services.job_units]` and `hme-gap-sweep.timer` to
-     `services.timers` in `/etc/laynes/monitor.toml`.
-9. **Monitoring verification**: next data pass.
-   - The 12-04/12-05 day incidents resolve when their day reconciles.
-   - The old per-store "no ingestion run" incidents resolve store by store as each becomes
-     VERIFIED.
-   - Shepherd keeps one precise "goal counts do not match" incident while it is PARTIAL.
-   - Nothing is closed by hand.
+   `.venv` is untouched. Run these there (all offline):
+   - `tools/test_store_level_validation.py`;
+   - `tools/test_goal_consistency.py`;
+   - `tools/test_outliers_compat.py`;
+   - `tools/test_date_structure_js.py`.
+
+   Then run `tools/replay_capture.py` on one fixture capture. It must print
+   `exit 0 -- fresh`.
+5. **Plan, read-only**: `venv/bin/python hme_gap_sweep.py --plan`. This logs in nowhere
+   and writes nothing. Expected plans:
+   - 12-04 and 12-05: `NETWORK`;
+   - 12-06..12-08: `MANUAL` (rc=1);
+   - 12-09: `NETWORK` (no run row).
+6. **Single-date controlled test on production source, 2026-12-09** (one login, nothing
+   else running):
+   - Command: `venv/bin/python hme_backfill.py --start 2026-12-09 --end 2026-12-09 --max-attempts 1`
+   - **Expect in the log:**
+     - `outliers-client: ok=True strategy=HYBRID_FACT_PAGE_SLICER target=Dim_Date[Date] page=Outliers CD`;
+     - the other three reports as before;
+     - `freshness: OK`.
+   - **Expect in the database:**
+     - one run with `reconciliation_ok = true`;
+     - 11 VERIFIED store-days;
+     - one `hme_extract_attempt` row (trigger `backfill`, outcome `LOADED`);
+     - the facts file's `source_formats.outliers-client.fact_schema = dim_stores`;
+     - every other date's rows unchanged.
+   - **Stop on any other outcome.** Nothing is retried blindly. This proves the new Outliers
+     handling against production source before anything is automated.
+7. **2026-12-08, 12-07, 12-06**: the same command, one date at a time, with the same
+   expectations.
+8. **2026-12-05, then 2026-12-04**: one date at a time. These re-extract the
+   Shepherd-goal days with the 1.9.0 store-level goal rule. Expect:
+   - 11 VERIFIED; **or**
+   - 10 VERIFIED and Shepherd `PARTIAL / GOAL_UNVERIFIED` with the counts.
+
+   Anything else is a stop.
+9. **Verify all 11 stores × 6 days** (read-only):
+   ```sql
+   SELECT business_date, trust_status, count(*)
+     FROM v_hme_store_day_trust_llm
+    WHERE business_date BETWEEN '2026-12-04' AND '2026-12-09'
+    GROUP BY 1, 2 ORDER BY 1, 2;
+   ```
+10. **Wait for one unattended daily run.** The next 05:30 run (business date 12-10) must load
+    11 VERIFIED, using the Outliers hybrid.
+    - Until then, **no recovery automation is switched on**.
+    - If the 05:30 run fails, stop and investigate. Steps 11–12 do not happen.
+11. **Retry recovery**:
+    - `systemctl edit hme-reconciliation-retry.service` → `Environment=HME_RETRY_RECOVERY=1`,
+      then `daemon-reload`.
+    - Watch one 10:15 run.
+12. **Gap sweep**, on a later day than step 11:
+    - Install `systemd/hme-gap-sweep.{service,timer}` into `/etc/systemd/system`. Do not
+      enable it yet.
+    - Run `systemctl start hme-gap-sweep.service` once, supervised, and read
+      `gap-sweep-<date>.log`.
+    - Then `systemctl enable --now hme-gap-sweep.timer`. It must read 18:45 UTC in CST.
+    - Add `"hme-gap-sweep" = "HIGH"` to `[services.job_units]` and `hme-gap-sweep.timer` to
+      `services.timers` in `/etc/laynes/monitor.toml`.
+13. **Monitoring verification**: next data pass.
+    - The 12-04..12-09 day incidents resolve when their day reconciles.
+    - The old per-store "no ingestion run" incidents resolve store by store as each becomes
+      VERIFIED.
+    - Shepherd keeps one precise "goal counts do not match" incident while it is PARTIAL.
+    - Nothing is closed by hand.
 
 ## Backfill plan (none of this runs during development)
 
 | Date | Original cause | Plan |
 |---|---|---|
-| 2026-12-04 | goal-bucket refusal (Shepherd +15) | runbook step 5. The 06:08 capture already reconciled every store except Shepherd's goal |
-| 2026-12-05 | goal-bucket refusal (Shepherd +43 → +15, 109 +2) | runbook step 6. No stored capture had settled (Trend lagged at 7 stores), so this needs a fresh extract |
+| 2026-12-04 | goal-bucket refusal (Shepherd +15) | runbook step 8. **Replayed from the 2026-12-10 capture: 11 VERIFIED.** Shepherd's PA, Outliers and Trend have since settled at 387, exactly the goal visual's count: the discrepancy was late-arriving source data, not a counting difference |
+| 2026-12-05 | goal-bucket refusal (Shepherd +43 → +15, 109 +2) | runbook step 8. **Replayed: 11 VERIFIED.** Shepherd settled at 359 = goal buckets |
+| 2026-12-06 | Outliers report format change (rc=1, run 638) | runbook step 7. **Replayed: 11 VERIFIED** (PA = Outliers departures = Trend at every store) |
+| 2026-12-07 | same (run 639) | runbook step 7. **Replayed: 11 VERIFIED** |
+| 2026-12-08 | same (run 640) | runbook step 7. **Replayed: 11 VERIFIED** |
+| 2026-12-09 | same; attempt 3 timed out, **no run row** | runbook step 6, the first controlled date. **Replayed: 11 VERIFIED** |
 | 2026-10-02..05 | NEW-model rollout: PA returned **0 store rows** (goals 34), rc 3 on every attempt | recoverable only if HME still serves those dates. Never retried since 10-06. First **one** single-date backfill of 10-02 with `--max-attempts 1`. If PA returns rows that reconcile, do 10-03..05 one at a time |
 | 2026-10-07 | `TenantScopeError: no store identifiers in result` (rollout) | after 10-02 succeeds, one single-date backfill. A repeat of the same error means a human decision, not more attempts |
 | 2026-11-26 Pasadena / Nederland | genuine absence (Thanksgiving) | **no action**: the incidents stay open until the closures are confirmed in `closures.store_days` |
+
+The replays are from real captures, but the production backfill re-extracts the days. The
+loaded figures must therefore match those expectations, or the runbook stops.
 
 Shepherd: if a re-extract still differs, the sweep retries it (up to 4 automatic attempts,
 ≥ 20 h apart), then escalates. A persistent difference is a question for HME, by comparing
@@ -224,6 +313,6 @@ the two reports in the portal, not something to accept automatically.
      not change served trust.
    - It restores both views and keeps the attempt audit.
    - Tested: the old loader works afterwards, and migration 73 re-applies.
-5. **Monitor**: remove the `monitor.toml` entries from step 8.
+5. **Monitor**: remove the `monitor.toml` entries from step 12.
 
 No full-database restore is ever needed: no existing row is changed by the migration.

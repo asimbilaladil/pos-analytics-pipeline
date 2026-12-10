@@ -103,7 +103,9 @@ How a failed HME day is reported (migration 73, see `docs/HME_RECOVERY.md`):
 - **No loaded network run for the day:** ONE day-level incident. Its
   category names the failure class: `extract_refused` (with the failed
   validation rule), `login_rejected` (automatic retries stopped),
-  `ingestion_failed` or `missing_ingestion`. Its evidence lists every affected
+  `ingestion_failed` (with the extractor's own refusal line, e.g. `MANDATORY
+  REPORT FAILED: outliers-client: ...`, or `rc=124 (timed out ...)`) or
+  `missing_ingestion`. Its evidence lists every affected
   store and the retry history (`evidence.recovery`). The stores report
   `PENDING` "covered by the day-level incident": no store incident is opened,
   and none already open is closed.

@@ -203,13 +203,14 @@ def mon_conn():
 ST = Store(":memory:")
 
 
-def monitor_pass(now=MON_NOW):
-    ctx = engine.Context(cfg, ST, now, "data", pg_connect=mon_conn)
+def monitor_pass(now=MON_NOW, store=None):
+    st = ST if store is None else store
+    ctx = engine.Context(cfg, st, now, "data", pg_connect=mon_conn)
     try:
         res = mon_hme.days(ctx)
     finally:
         ctx.close()
-    engine.apply_results(ST, cfg, res, now)
+    engine.apply_results(st, cfg, res, now)
     return res
 
 
@@ -227,9 +228,44 @@ check("12-04 day: FAIL 'extract refused by validation' (run 636: rc=3), all 11 s
       day4f.state == FAIL and day4f.category == "extract_refused"
       and day4f.title == "HME extract refused by validation for the day"
       and "all 11 mapped stores" in (day4f.actual or ""), (day4f.category, day4f.actual))
-# The isolated copy is the 08:32 UTC 2026-12-06 backup: run 637 (12-05) started later.
-check("12-05 day (no run in this copy): FAIL 'No HME ingestion run for the day'",
-      day5.state == FAIL and day5.category == "missing_ingestion", (day5.category, day5.actual))
+# The isolated copy is whichever nightly backup was restored: run 637 (12-05)
+# exists from the 2026-12-07 backup on, and is then refused like 12-04.
+if q("SELECT count(*) FROM hme_ingest_run WHERE business_date='2026-12-05'")[0][0]:
+    check("12-05 day (run 637 in this copy): FAIL 'extract refused by validation'",
+          day5.state == FAIL and day5.category == "extract_refused", (day5.category, day5.actual))
+else:
+    check("12-05 day (no run in this copy): FAIL 'No HME ingestion run for the day'",
+          day5.state == FAIL and day5.category == "missing_ingestion", (day5.category, day5.actual))
+# 2026-12-06..08: the Outliers report change (extractor rc=1, mandatory report
+# failed, no facts) -- one day incident each, classified as an ingestion failure.
+# Evaluated "as of" 2026-12-10 in a separate incident store, so the incident
+# counts asserted below for the 12-06 pass are unaffected.
+r_dec10 = monitor_pass(datetime.datetime(2026, 12, 10, 15, 0, tzinfo=UTC), store=Store(":memory:"))
+for dd in ("2026-12-06", "2026-12-07", "2026-12-08"):
+    if not q("SELECT count(*) FROM hme_ingest_run WHERE business_date=%s", (dd,))[0][0]:
+        continue
+    dr = [r for r in r_dec10 if r.check == "day_reconciliation" and r.business_date == dd]
+    check(f"{dd} day (rc=1, Outliers report refused): one FAIL 'ingestion_failed' day incident",
+          len(dr) == 1 and dr[0].state == FAIL and dr[0].category == "ingestion_failed",
+          [(r.category, r.actual) for r in dr])
+    st = [r for r in r_dec10 if r.check != "day_reconciliation" and r.business_date == dd
+          and r.state == FAIL]
+    check(f"{dd}: no per-store incidents (every store covered by the day incident)", not st,
+          [(r.check, r.store_id) for r in st][:5])
+d9 = [r for r in r_dec10 if r.check == "day_reconciliation" and r.business_date == "2026-12-09"]
+if not q("SELECT count(*) FROM hme_ingest_run WHERE business_date='2026-12-09'")[0][0]:
+    check("2026-12-09 (attempt 3 hung; no run row): one FAIL 'missing_ingestion' day incident",
+          len(d9) == 1 and d9[0].state == FAIL and d9[0].category == "missing_ingestion",
+          [(r.category, r.actual) for r in d9])
+cat, title, actual = mon_hme._day_failure([{"warnings": [
+    "extractor rc=1; no facts file produced [EXTRACT_ERROR: MANDATORY REPORT FAILED: "
+    "outliers-client: ambiguous structure: both old and new naming present]"]}], [])
+check("new-style rc=1 run: the day incident names the extractor's failed rule",
+      cat == "ingestion_failed" and "MANDATORY REPORT FAILED: outliers-client" in actual, actual)
+check("failure_rule() extracts the extractor's own refusal line",
+      R.failure_rule("login: ok\n  [extract] MANDATORY REPORT FAILED: outliers-client: ambiguous "
+                     "structure\nTraceback ...\nhme.guard.TenantScopeError: 1 mandatory report(s)")
+      == "MANDATORY REPORT FAILED: outliers-client: ambiguous structure")
 cat, title, actual = mon_hme._day_failure(
     [{"warnings": ["extractor rc=3 [NOT_FRESH: not fresh: goal_buckets_no_wrong_range_pattern]"]}], [])
 check("new-style failed run: the incident names the exact failed rule",
@@ -611,6 +647,63 @@ q("DELETE FROM hme_extract_attempt WHERE business_date IN ('2026-07-01','2026-07
 ok, _ = R.login_guard(c, trigger="sweep", env_file=ENVF)
 check("guard open again once the failures are gone", ok)
 c.close()
+
+section("8b. extractor timeout (2026-12-09 attempt 3 hung 30 min, no run row was written)")
+check("timeout after a confirmed login -> EXTRACT_ERROR, recoverable, not a login failure",
+      cls(R.RC_EXTRACTOR_TIMEOUT, "login: ok (no MFA step)")[:3] == ("EXTRACT_ERROR", True, False)
+      and cls(R.RC_EXTRACTOR_TIMEOUT, "login: ok")[3].get("timed_out") is True)
+check("timeout with no confirmed login -> counted against the login guard, not recoverable",
+      cls(R.RC_EXTRACTOR_TIMEOUT, "")[:3] == ("EXTRACT_ERROR", False, True))
+check("a failed run recorded for a post-login timeout is recoverable from its warning text",
+      R._failure_class_from_run({"warnings": ["extractor rc=124 (timed out after 1800s, login ok); "
+                                              "no facts file produced [EXTRACT_ERROR]"]})[0] is True)
+check("... and one without a confirmed login is treated as a LOGIN failure: retried only "
+      "through the login guard",
+      R._failure_class_from_run({"warnings": ["extractor rc=124 (timed out after 1800s, login not "
+                                              "confirmed); no facts file produced [EXTRACT_ERROR]"]})
+      == (True, R.LOGIN_BEHIND_GUARD))
+import subprocess as _sp  # noqa: E402
+_run = _sp.run
+
+
+def _hang(cmd, **kw):
+    raise _sp.TimeoutExpired(cmd, kw.get("timeout"), output=b"login: ok (no MFA step)\n", stderr=b"")
+
+
+_sp.run = _hang
+try:
+    rc_t, path_t = I.run_extractor("2026-12-09", {}, None)
+finally:
+    _sp.run = _run
+check("run_extractor survives TimeoutExpired: returns the timeout code, no facts, keeps partial output",
+      rc_t == R.RC_EXTRACTOR_TIMEOUT and path_t is None
+      and "login: ok" in I.LAST_EXTRACTOR_OUTPUT["stdout"], (rc_t, path_t))
+q("DELETE FROM hme_extract_attempt WHERE business_date = '2026-07-03'")
+q("DELETE FROM hme_ingest_run WHERE business_date = '2026-07-03'")
+ext_calls.clear()
+
+
+def _timing_out(date, env, fh):
+    ext_calls.append(date)
+    I.LAST_EXTRACTOR_OUTPUT["stdout"] = "login: ok (no MFA step)"
+    return R.RC_EXTRACTOR_TIMEOUT, None
+
+
+I.run_extractor = _timing_out
+try:
+    code, _, why = I.ingest_date("2026-07-03", env={}, fh=None, max_attempts=2, backoff=[0, 0])
+finally:
+    I.run_extractor = _re
+runs_t = q("SELECT status, warnings FROM hme_ingest_run WHERE business_date='2026-07-03'")
+check("an all-timeout day ends with a RECORDED failed run (not a crash with no row)",
+      code == I.EXIT_HARD_FAILURE and len(runs_t) == 1 and runs_t[0][0] == "failed"
+      and "timed out" in " ".join(runs_t[0][1]), (code, runs_t, why))
+check("post-login timeouts are retried by the backoff loop and audited each time",
+      ext_calls == ["2026-07-03", "2026-07-03"]
+      and q("SELECT count(*), bool_and(recoverable), bool_or(login_failed) FROM hme_extract_attempt "
+            "WHERE business_date='2026-07-03'") == [(2, True, False)])
+q("DELETE FROM hme_extract_attempt WHERE business_date = '2026-07-03'")
+q("DELETE FROM hme_ingest_run WHERE business_date = '2026-07-03'")
 
 # ---------------------------------------------------------------------------
 section("16. concurrency: one HME job at a time")

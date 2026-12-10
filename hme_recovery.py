@@ -27,6 +27,7 @@ RC_OK = 0
 RC_NOT_FRESH = 3
 RC_LOGIN_REJECTED = 6       # password submitted, login did not complete
 RC_LOGIN_UNAVAILABLE = 7    # failed before the password was submitted
+RC_EXTRACTOR_TIMEOUT = 124  # killed by the orchestrator after EXTRACTOR_TIMEOUT_S (not an extractor code)
 
 LOADED = "LOADED"
 NOT_FRESH = "NOT_FRESH"
@@ -60,6 +61,23 @@ MAX_FAILED_LOGINS_24H = 2
 ATTEMPT_TABLE = "hme_extract_attempt"
 
 
+# Lines in which the extractor names WHY it refused a day (most specific first).
+_RULE_MARKERS = ("MANDATORY REPORT FAILED:", "MANDATORY REPORT NEVER RAN:", "unknown fact schema:",
+                 "unknown Multi schema:", "TenantScopeError:", "IncompleteSourceError:")
+
+
+def failure_rule(stdout):
+    """The extractor's own one-line reason for a refused day, trimmed to 200
+    characters, or None. It never carries credentials: the extractor only
+    prints report names, field names and store numbers."""
+    lines = (stdout or "").splitlines()
+    for marker in _RULE_MARKERS:
+        for line in lines:
+            if marker in line:
+                return line[line.index(marker):].strip()[:200]
+    return None
+
+
 def classify_extractor_result(rc, stdout="", facts_doc=None):
     """(outcome, recoverable, login_failed, detail) for one extractor run that
     did NOT produce a loadable fresh extract (rc != 0). Fail closed: anything
@@ -68,6 +86,9 @@ def classify_extractor_result(rc, stdout="", facts_doc=None):
     out = stdout or ""
     login_ok = "login: ok" in out
     detail = {"login_ok": login_ok}
+    rule = failure_rule(out)
+    if rule:
+        detail["failure_rule"] = rule
     if rc == RC_NOT_FRESH:
         flags = (facts_doc or {}).get("freshness_detail") or {}
         failed = sorted(k for k, v in flags.items() if k != "ok" and v is False)
@@ -82,6 +103,12 @@ def classify_extractor_result(rc, stdout="", facts_doc=None):
         return LOGIN_REJECTED, False, True, detail
     if rc == RC_LOGIN_UNAVAILABLE:
         return LOGIN_UNAVAILABLE, True, False, detail
+    if rc == RC_EXTRACTOR_TIMEOUT:
+        # Killed by the orchestrator's ceiling. After a confirmed login this is a
+        # transport/render hang: recoverable. Without one, whether a password was
+        # consumed is unknown, so it counts against the login guard.
+        detail["timed_out"] = True
+        return EXTRACT_ERROR, login_ok, (not login_ok), detail
     if not login_ok and ("wait_for_url" in out or "/welcome" in out):
         # extractor < 1.9.0: a post-submit login timeout surfaced as a traceback.
         return LOGIN_REJECTED, False, True, dict(detail, legacy_login_traceback=True)
@@ -169,6 +196,8 @@ def _failure_class_from_run(run):
     w = " ".join(run.get("warnings") or [])
     if "rc=3" in w or "rc=7" in w:
         return True, "extractor reported the source not fresh / login page unavailable"
+    if f"rc={RC_EXTRACTOR_TIMEOUT} (timed out" in w and "login ok" in w:
+        return True, "extractor timed out after a successful login"
     if "rc=6" in w or "LOGIN" in w.upper():
         return True, LOGIN_BEHIND_GUARD
     return False, f"unclassified failure ({w[:120] or 'no detail'})"

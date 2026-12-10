@@ -273,6 +273,11 @@ def refresh_tenant_inventory(conn, fh):
 LAST_EXTRACTOR_OUTPUT = {"stdout": ""}
 
 
+# Hard ceiling on one extractor invocation; a normal run takes 5-6 minutes.
+EXTRACTOR_TIMEOUT_S = 1800
+RC_EXTRACTOR_TIMEOUT = recovery.RC_EXTRACTOR_TIMEOUT
+
+
 def run_extractor(date, env, fh):
     """Returns (returncode, facts_path_or_None). The extractor's stdout is kept
     in LAST_EXTRACTOR_OUTPUT for failure classification."""
@@ -284,8 +289,23 @@ def run_extractor(date, env, fh):
     child = dict(os.environ)
     child.update(env)
     child["HME_RAW_DIR"] = RAW_DIR
-    proc = subprocess.run(cmd, cwd=DOWNLOADER, env=child,
-                          capture_output=True, text=True, timeout=1800)
+    try:
+        proc = subprocess.run(cmd, cwd=DOWNLOADER, env=child,
+                              capture_output=True, text=True, timeout=EXTRACTOR_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        # 2026-12-10: attempt 3 for 12-09 hung for the full 30 min; the uncaught
+        # TimeoutExpired killed the orchestrator before any run row was written,
+        # so the day showed "no ingestion run" instead of a recorded failure.
+        # The killed extractor writes no facts. Its partial output is kept so the
+        # classifier can tell whether the login had completed.
+        def _txt(b):
+            return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
+        so, se = _txt(e.stdout), _txt(e.stderr)
+        LAST_EXTRACTOR_OUTPUT["stdout"] = so + "\n" + se[-4000:]
+        for line in so.splitlines():
+            log(f"  [extract] {line}", fh)
+        log(f"  [extract] TIMED OUT after {EXTRACTOR_TIMEOUT_S}s; extractor killed", fh)
+        return RC_EXTRACTOR_TIMEOUT, None
     LAST_EXTRACTOR_OUTPUT["stdout"] = (proc.stdout or "") + "\n" + (proc.stderr or "")[-4000:]
     for line in (proc.stdout or "").splitlines():
         log(f"  [extract] {line}", fh)
@@ -404,10 +424,14 @@ def ingest_date(target, *, env, fh, max_attempts=MAX_ATTEMPTS, dry_run=False,
             outcome, recoverable, login_failed, det = recovery.classify_extractor_result(
                 rc, out, fdoc)
             last_reason = (f"extractor rc={rc}"
+                           + (f" (timed out after {EXTRACTOR_TIMEOUT_S}s, login "
+                              f"{'ok' if det.get('login_ok') else 'not confirmed'})"
+                              if det.get("timed_out") else "")
                            + ("" if facts_path else "; no facts file produced")
                            + f" [{outcome}"
                            + (": not fresh: " + ", ".join(det["failed_freshness_flags"])
                               if det.get("failed_freshness_flags") else "")
+                           + (": " + det["failure_rule"] if det.get("failure_rule") else "")
                            + "]")
             log(f"attempt {attempt} failed: {last_reason}", fh)
             _record(target, trigger=trigger, attempt=attempt, started=a_started,
