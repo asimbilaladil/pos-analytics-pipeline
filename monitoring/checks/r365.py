@@ -28,6 +28,7 @@ CHECK_WEEK = "weekly_coverage"
 CHECK_STORE_WEEK = "store_week_coverage"
 CHECK_PERIOD = "period_coverage"
 CHECK_PERIOD_SOURCE = "period_source_sync"
+CHECK_DAILY = "daily_sync"
 
 _WEEKS_SQL = """
 SELECT week_start, week_end, week_status, source_complete, reconciliation_ok,
@@ -52,6 +53,20 @@ ORDER BY m.establishment_id
 _LAST_RUN_SQL = """
 SELECT id, status, error_code, completed_at, requested_week_start
 FROM r365_ingest_run ORDER BY id DESC LIMIT 1
+"""
+
+# Daily PROVISIONAL sync (migration 72). Separate from the verified weeks above:
+# a provisional day never counts toward "latest verified".
+_DAILY_RUN_SQL = """ /* r365_daily_last_run */
+SELECT id, status, error_code, started_at, completed_at, requested_week_start,
+       source_max_date, missing_store_days
+FROM r365_ingest_run WHERE trigger = 'daily' ORDER BY id DESC LIMIT 1
+"""
+_DATA_DATES_SQL = """ /* r365_data_dates */
+SELECT max(week_end)     FILTER (WHERE week_status = 'COMPLETE')    AS latest_verified_week_end,
+       max(data_through) FILTER (WHERE week_status = 'PROVISIONAL') AS latest_provisional_date,
+       max(data_through)                                            AS latest_loaded_date
+FROM v_r365_completeness_llm
 """
 
 
@@ -129,8 +144,60 @@ def weekly(ctx) -> list[CheckResult]:
                            for k, v in (last[0] if last else {}).items()}}
     if covered is not None:     # omitted (coverage unknown) when no expected week was loaded
         detail["covered_stores"] = [{"id": k, "name": v} for k, v in sorted(covered.items())]
+    out += _daily(ctx, pg, cfg, detail)
     ctx.source_status(SRC_R365, newest_loaded, detail)
     return out
+
+
+def _daily(ctx, pg, cfg, detail) -> list[CheckResult]:
+    """Daily PROVISIONAL sync: dates into the source detail always; a verdict only
+    once the daily timer is installed. The result carries NO business_date, so it
+    can never move the dashboard's "latest verified" date."""
+    dd = (rows(pg, _DATA_DATES_SQL) or [{}])[0]
+    iso = lambda v: v.isoformat() if hasattr(v, "isoformat") else v  # noqa: E731
+    detail["latest_verified_week_end"] = iso(dd.get("latest_verified_week_end"))
+    detail["latest_provisional_date"] = iso(dd.get("latest_provisional_date"))
+    last = (rows(pg, _DAILY_RUN_SQL) or [None])[0]
+    detail["daily_sync"] = {k: iso(v) for k, v in last.items()} if last else None
+    timer = _timer_state(ctx, cfg["daily_timer"])
+    detail["daily_sync_timer"] = timer
+    if not timer.get("installed"):
+        return []          # not rolled out (or systemd unreadable): no verdict
+    base = dict(source=SRC_R365, check=CHECK_DAILY, qualifier=timer["unit"],
+                expected=f"a daily run within {cfg['daily_max_age_hours']} h, not FAILED, data "
+                         f"no more than {cfg['daily_max_lag_days']} day(s) behind yesterday")
+    ev = {"daily_sync": detail["daily_sync"], "timer": timer,
+          "latest_loaded_date": iso(dd.get("latest_loaded_date")),
+          "latest_provisional_date": detail["latest_provisional_date"],
+          "latest_verified_week_end": detail["latest_verified_week_end"]}
+    yesterday = clock.chicago(ctx.now).date() - timedelta(days=1)
+    loaded = dd.get("latest_loaded_date")
+    finished = last and (last["completed_at"] or last["started_at"])
+    if not timer.get("enabled") or not timer.get("active"):
+        return [CheckResult(state=FAIL, severity=WARNING, category="daily_sync_inactive",
+                            title="R365 daily sync timer is not enabled/active",
+                            actual=f"{timer['unit']}: enabled={timer.get('enabled')} "
+                                   f"active={timer.get('active')}", evidence=ev, **base)]
+    if not last or not finished or \
+            ctx.now - finished > timedelta(hours=int(cfg["daily_max_age_hours"])):
+        return [CheckResult(state=FAIL, severity=WARNING, category="daily_sync_missed",
+                            title="R365 daily sync has not run recently",
+                            actual=f"last daily run {iso(finished) if last else 'never'}",
+                            evidence=ev, **base)]
+    if last["status"] == "FAILED":
+        return [CheckResult(state=FAIL, severity=WARNING, category="daily_sync_failed",
+                            title="R365 daily sync failed; provisional data is from an earlier run",
+                            actual=f"run {last['id']} FAILED {last['error_code']}", evidence=ev,
+                            **base)]
+    if loaded is None or (yesterday - loaded).days > int(cfg["daily_max_lag_days"]):
+        return [CheckResult(state=FAIL, severity=WARNING, category="daily_sync_lagging",
+                            title="R365 daily data is behind",
+                            actual=f"newest loaded day {iso(loaded)}, yesterday {yesterday}",
+                            evidence=ev, **base)]
+    return [CheckResult(state=OK, title="R365 daily sync current",
+                        actual=f"provisional through {detail['latest_provisional_date'] or '-'}; "
+                               f"verified through {detail['latest_verified_week_end'] or '-'}",
+                        evidence=ev, **base)]
 
 
 _PERIODS_SQL = """

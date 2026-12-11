@@ -109,7 +109,8 @@ def _gate_summary(g: dict, domain: str) -> dict:
                            "latest_complete_week_end", "ingest_schedule") if k in r}
         s["coverage"] = {k: r.get(k) for k in
                          ("covered_dates_in_scope", "requested_dates",
-                          "partial_weeks_in_scope") if k in r}
+                          "partial_weeks_in_scope", "provisional_weeks_in_scope",
+                          "latest_provisional_date") if k in r}
     elif domain == "hme":
         h = g.get("hme") or {}
         s["freshness"] = {k: h.get(k) for k in
@@ -194,7 +195,7 @@ def _sum_rows(rows_: list[dict], keys) -> dict:
 
 _R365_DAILY_SQL = """
 SELECT establishment_id, business_date, day_status, net_sales, gross_sales,
-       guest_count, check_count, labor_hours, labor_cost
+       guest_count, check_count, labor_hours, labor_cost, week_status
   FROM v_r365_store_daily_llm
  WHERE establishment_id = ANY(%(ids)s)
    AND business_date >= %(start)s AND business_date < %(end)s
@@ -273,8 +274,11 @@ def sales_guest_counts(ids: list[int], start: date, end: date, group_by: str) ->
                      "days_requested": len(requested_days),
                      "days_with_data": len(r365_days) if r365_ok else None,
                      "days_without_data": ranges_of(missing_r365),
-                     "note": ("R365 is loaded weekly; recent days are normally absent "
-                              "and are unknown, not zero")},
+                     "provisional_days": len([d for d in r365_days
+                                              if r365[(i, d)].get("week_status") == "PROVISIONAL"]),
+                     "note": ("R365 is verified weekly (Thursday); a daily sync adds "
+                              "PROVISIONAL days of weeks not yet verified, which may still "
+                              "change. Days not loaded are unknown, not zero")},
         })
 
         def day_row(d: date):
@@ -295,6 +299,7 @@ def sales_guest_counts(ids: list[int], start: date, end: date, group_by: str) ->
                         **revel_metrics(rv, pays.get((i, d)))},
                     "r365": None if rr is None else {
                         "day_status": rr["day_status"],
+                        "provisional": rr.get("week_status") == "PROVISIONAL",
                         "net_sales": num(rr["net_sales"]), "gross_sales": num(rr["gross_sales"]),
                         "guest_count": rr["guest_count"], "check_count": rr["check_count"]},
                 })
@@ -328,7 +333,9 @@ def sales_guest_counts(ids: list[int], start: date, end: date, group_by: str) ->
                                            if r["guest_count"] is not None)),
                     "check_count": int(sum(r["check_count"] for r in rrs
                                            if r["check_count"] is not None)),
-                    "days_included": len(rrs), "days_requested": len(requested_days)},
+                    "days_included": len(rrs), "days_requested": len(requested_days),
+                    "provisional_days_included": sum(1 for r in rrs
+                                                     if r.get("week_status") == "PROVISIONAL")},
             })
 
     return {

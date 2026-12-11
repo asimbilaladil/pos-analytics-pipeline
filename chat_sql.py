@@ -1015,9 +1015,12 @@ A: Numbered list, qty and revenue each.
 # reviewed, tested and committed on its own.
 
 R365_GUIDANCE = """\
-R365 WEEKLY-REPORT DATA (migrations 54/55). Restaurant365 figures for all 12
+R365 WEEKLY-REPORT DATA (migrations 54/55/72). Restaurant365 figures for all 12
 stores, VERIFIED-mapped to establishment_id. Loaded from 2026-08-13 onward
-ONLY, once a week (Thursday 20:00 America/Chicago). Grain: store x day and the
+ONLY. The OFFICIAL load is weekly (Thursday 20:00 America/Chicago) and grades
+each finished week COMPLETE (verified) or PARTIAL. A daily sync (06:30) also
+loads the days of weeks not graded yet as PROVISIONAL daily rows: they may
+still change and have no official weekly row. Grain: store x day and the
 OFFICIAL store x week. Weeks run Thursday -> Wednesday, America/Chicago.
 
 v_r365_store_daily_llm    — establishment_id x business_date
@@ -1029,7 +1032,7 @@ v_r365_store_daily_llm    — establishment_id x business_date
     gift_cards_redeemed, gift_cards_sold, tips_declared, credit_card_tips,
     void_count, void_amount,
     forecasted_sales, forecast_sales_base, sales_vs_forecast_amount,
-    sales_vs_forecast_pct
+    sales_vs_forecast_pct, week_status (COMPLETE / PARTIAL / PROVISIONAL)
 v_r365_store_weekly_llm   — establishment_id x week_start (OFFICIAL weekly row)
     store_name, week_start, week_end, fiscal_year, period_number, period_label,
     week_status, days_with_data, and the same metrics (no expected_cash),
@@ -1042,10 +1045,11 @@ v_r365_store_period_llm   — establishment_id x AYG fiscal period, rolled up fr
     forecast_days, days_in_period, forecast_coverage_status,
     sales_on_forecast_days, sales_on_days_without_forecast (see FORECAST)
 v_r365_completeness_llm   — one row per loaded week: week_start, week_end,
-    period_label, week_status (COMPLETE / PARTIAL), source_complete,
+    period_label, week_status (COMPLETE / PARTIAL / PROVISIONAL), source_complete,
     reconciliation_ok, expected/observed_store_count, stores_with_full_week,
     missing_store_days, closed_store_days, pre_opening_store_days,
-    latest_refresh_failed. Reference data: no scope declaration needed.
+    latest_refresh_failed, data_through (newest loaded day of the week).
+    Reference data: no scope declaration needed.
 
 WHICH VIEW: daily questions -> v_r365_store_daily_llm. Weekly questions ->
 v_r365_store_weekly_llm (never rebuild a week by summing daily rows; the weekly
@@ -1174,7 +1178,11 @@ day with NO row is missing data: unknown, never zero.
 
 TRUST — check_data with domains ['r365'] (or the run_sql scope gate) reads
 v_r365_completeness_llm. week_status PARTIAL means stores/days are missing or
-daily sums did not reconcile to the official week: exclude or label it. If the
+daily sums did not reconcile to the official week: exclude or label it.
+week_status PROVISIONAL means the week is not finished or not graded yet: its
+days come from the daily sync, may still change, and have NO official weekly
+row. Label every such figure "provisional" with its dates, never call it final
+or verified, and never compare a week-to-date total with a full week. If the
 requested range runs past the latest loaded date or before 2026-08-13, answer
 for the covered dates only and say the coverage is partial. A store missing
 from R365 is unknown, not zero.
@@ -3274,6 +3282,10 @@ R365_SEMANTICS = [
     "NULL means mathematically undefined (zero denominator) or no forecast "
     "entered -- never 0%.",
     "A missing R365 row means no data, never zero.",
+    "week_status PROVISIONAL = days loaded by the daily sync from a week not yet "
+    "graded (in progress, or finished but not yet verified by the Thursday load): "
+    "label such figures provisional with their dates; they may still change and "
+    "are never final, verified or a full week.",
     "day_status CLOSED / PRE_OPENING rows are genuine source rows with zero "
     "trading; exclude them from 'normal operating day' comparisons or say so.",
     "Forecast variance uses forecast-covered sales: SUM(forecast_sales_base) - "
@@ -3292,7 +3304,8 @@ _R365_WEEKS_SQL = """
 SELECT week_start, week_end, fiscal_year, period_label, week_status,
        source_complete, reconciliation_ok, expected_store_count,
        observed_store_count, stores_with_full_week, missing_store_days,
-       closed_store_days, pre_opening_store_days, latest_refresh_failed
+       closed_store_days, pre_opening_store_days, latest_refresh_failed,
+       data_through
   FROM v_r365_completeness_llm
  ORDER BY week_start
 """
@@ -3362,8 +3375,9 @@ def r365_freshness(latest_complete_week_start, now=None) -> dict:
         "expected_week_end": (expected + timedelta(days=6)).isoformat(),
         "next_ingest_window": nxt.strftime("%Y-%m-%d %H:%M America/Chicago"),
         "ingest_schedule": (f"weekly, Thursday {R365_INGEST_HOUR:02d}:00 "
-                            "America/Chicago; loads the Thursday->Wednesday "
-                            "week that closed the night before"),
+                            "America/Chicago; loads and verifies the Thursday->"
+                            "Wednesday week that closed the night before. A daily "
+                            "06:30 sync may add PROVISIONAL days of ungraded weeks"),
     }
 
 
@@ -3379,19 +3393,32 @@ def _r365_summary(cur) -> dict:
     complete = [w for w in weeks if w["week_status"] == "COMPLETE"]
     latest_complete = complete[-1] if complete else None
     latest_loaded = weeks[-1] if weeks else None
+    provisional = [w for w in weeks if w["week_status"] == "PROVISIONAL"]
     summary = {
         "weeks": weeks,
         "coverage_start": R365_COVERAGE_START,
-        "latest_daily_date": latest_loaded["week_end"] if latest_loaded else None,
+        # A graded week covers its 7 days; a PROVISIONAL week only the days the
+        # daily sync has loaded (data_through), never its future days.
+        "latest_daily_date": (_r365_week_last_date(latest_loaded) if latest_loaded else None),
+        "latest_provisional_date": (provisional[-1]["data_through"] if provisional else None),
+        "provisional_weeks": [w["week_start"].isoformat() for w in provisional],
         "latest_complete_week_start": latest_complete["week_start"] if latest_complete else None,
         "latest_complete_week_end": latest_complete["week_end"] if latest_complete else None,
         "expected_store_count": latest_loaded["expected_store_count"] if latest_loaded else None,
         "mapped_store_count": latest_loaded["observed_store_count"] if latest_loaded else None,
         "partial_weeks": [w["week_start"].isoformat() for w in weeks
-                          if w["week_status"] != "COMPLETE"],
+                          if w["week_status"] == "PARTIAL"],
     }
     _r365_summary_cache.update(v=summary, at=time.time())
     return summary
+
+
+def _r365_week_last_date(w):
+    """Last loaded day a week covers: week_end once graded, data_through while
+    PROVISIONAL (None when nothing is loaded yet)."""
+    if w["week_status"] == "PROVISIONAL":
+        return w.get("data_through")
+    return w["week_end"]
 
 
 def _r365_block(cur, establishment_id, period_start, period_end):
@@ -3416,7 +3443,9 @@ def _r365_block(cur, establishment_id, period_start, period_end):
     in_scope = [w for w in loaded_weeks
                 if w["week_start"] <= last_d and w["week_end"] >= start_d]
     loaded_dates = {w["week_start"] + timedelta(days=i)
-                    for w in loaded_weeks for i in range(7)}
+                    for w in loaded_weeks for i in range(7)
+                    if _r365_week_last_date(w) is not None
+                    and w["week_start"] + timedelta(days=i) <= _r365_week_last_date(w)}
     requested = [start_d + timedelta(days=i) for i in range((end_d - start_d).days)]
     uncovered = [d for d in requested if d not in loaded_dates]
     before = [d for d in uncovered if d < R365_COVERAGE_START]
@@ -3449,6 +3478,7 @@ def _r365_block(cur, establishment_id, period_start, period_end):
             "week_end": w["week_end"].isoformat(),
             "period_label": w["period_label"],
             "week_status": w["week_status"],
+            "data_through": iso(w.get("data_through")),
             "fully_inside_scope": w["week_start"] >= start_d and w["week_end"] <= last_d,
             "observed_store_count": w["observed_store_count"],
             "expected_store_count": w["expected_store_count"],
@@ -3457,7 +3487,10 @@ def _r365_block(cur, establishment_id, period_start, period_end):
             "latest_refresh_failed": w["latest_refresh_failed"],
         } for w in in_scope],
         "partial_weeks_in_scope": [w["week_start"].isoformat() for w in in_scope
-                                   if w["week_status"] != "COMPLETE"],
+                                   if w["week_status"] == "PARTIAL"],
+        "provisional_weeks_in_scope": [w["week_start"].isoformat() for w in in_scope
+                                       if w["week_status"] == "PROVISIONAL"],
+        "latest_provisional_date": iso(s.get("latest_provisional_date")),
         "covered_dates_in_scope": len([d for d in requested if d in loaded_dates]),
         "requested_dates": len(requested),
         "uncovered_dates_in_scope": {
@@ -3630,6 +3663,13 @@ def _r365_gate(r: dict) -> tuple[list, list]:
 
     weeks = r.get("weeks_in_scope") or []
     partial = r.get("partial_weeks_in_scope") or []
+    provisional = r.get("provisional_weeks_in_scope") or []
+    if provisional:
+        warns.append("R365 week(s) " + ", ".join(provisional) + " in this scope are "
+                     "PROVISIONAL (loaded by the daily sync, not yet verified; data "
+                     f"through {r.get('latest_provisional_date')}): label every such "
+                     "figure provisional with its dates, it may still change; never call "
+                     "it final or compare a week-to-date total with a full week")
     if weeks and len(partial) == len(weeks):
         fails.append("R365 week(s) " + ", ".join(partial) + " are PARTIAL (missing "
                      "stores/days or daily-vs-weekly reconciliation failed); no "

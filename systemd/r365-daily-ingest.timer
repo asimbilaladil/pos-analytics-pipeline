@@ -1,0 +1,21 @@
+[Unit]
+Description=R365 daily PROVISIONAL sync, 06:30 America/Chicago
+
+[Timer]
+# The timezone MUST be part of the OnCalendar EXPRESSION (systemd 252+); a
+# `Timezone=` key does not exist and is silently ignored.
+#
+# Verify after any change with:  systemd-analyze calendar --iterations=2 \
+#     '*-*-* 06:30:00 America/Chicago'
+#   during CDT the elapse must read 11:30 UTC; during CST 12:30 UTC
+#
+# 06:30 Chicago: the upstream API's own daily sync + completeness heal starts
+# 06:00 Chicago, and the store day closed overnight. A store-day R365 has not
+# posted yet is simply re-fetched the next morning (3-day refresh window).
+# Thursday 20:00 remains the weekly, verifying run (r365-weekly-ingest.timer).
+OnCalendar=*-*-* 06:30:00 America/Chicago
+# No catch-up after downtime: the next morning's run covers the same window.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -127,6 +127,7 @@ export function SummaryStrip({ ov, groups }: { ov: MonitorOverview; groups: Inci
                 <Badge v={srcState(src)} />
                 <span className="truncate text-ink-500">
                   synced {ago(f?.last_sync_at)} · verified {f?.latest_verified_date ? shortDate(f.latest_verified_date) : 'none recent'}
+                  {f?.latest_provisional_date ? <span data-testid={`provisional-chip-${src}`}> · provisional {shortDate(f.latest_provisional_date)}</span> : null}
                 </span>
               </li>
             )
@@ -179,6 +180,8 @@ export function SourceFreshness({ ov }: { ov: MonitorOverview }) {
                   {f.latest_checked_date && <span className="text-ink-400"> · {counts(f.latest_checked_counts)}</span>}</dd>
                 <dt className="text-ink-500">Latest verified</dt><dd>{f.latest_verified_date
                   ? dateWithLabel(f.latest_verified_date, f.latest_verified_label) : <span className="text-amber-800">None in the monitored window</span>}</dd>
+                {f.latest_provisional_date && <><dt className="text-ink-500">Provisional through</dt>
+                  <dd data-testid={`provisional-card-${f.source}`}>{shortDate(f.latest_provisional_date)} <span className="text-ink-400">(daily, not yet verified)</span></dd></>}
                 <dt className="text-ink-500">Monitor check</dt><dd>{ago(f.last_check_at)}{f.retry_pending ? ' · retry pending' : ''}</dd>
               </dl>
             </li>
@@ -214,7 +217,9 @@ export function SourceFreshness({ ov }: { ov: MonitorOverview }) {
                     {f.latest_checked_date && <div className="text-[11px] text-ink-400">{counts(f.latest_checked_counts)}</div>}</td>
                   <td className="px-3 py-2" data-testid={`verified-${f.source}`}>
                     {f.latest_verified_date ? <span className="text-ink-700">{dateWithLabel(f.latest_verified_date, f.latest_verified_label)}</span>
-                      : <span className="text-amber-800">None in the monitored window</span>}</td>
+                      : <span className="text-amber-800">None in the monitored window</span>}
+                    {f.latest_provisional_date && <div className="text-[11px] text-ink-400" data-testid={`provisional-${f.source}`}>
+                      provisional through {shortDate(f.latest_provisional_date)} (daily, not yet verified)</div>}</td>
                   <td className="px-3 py-2 text-ink-700">{ago(f.last_check_at)}
                     {f.monitoring_state && f.monitoring_state !== 'HEALTHY' && <div className="mt-0.5"><Badge v={f.monitoring_state} /></div>}</td>
                   <td className="px-3 py-2">{f.retry_pending
