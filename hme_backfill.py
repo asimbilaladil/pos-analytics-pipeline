@@ -265,7 +265,7 @@ def main(argv=None):
             run(todo, ck=ck, ck_path=None if a.dry_run else ck_path, pause=a.pause, fh=fh,
                 ingest_fn=lambda d: ingest.ingest_date(
                     d, env=env, fh=fh, max_attempts=a.max_attempts,
-                    dry_run=a.dry_run, backoff=[0, 120]))
+                    dry_run=a.dry_run, backoff=[0, 120], trigger="backfill"))
         finally:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -335,7 +335,8 @@ def main_store(a, start, end):
             run(todo, ck=ck, ck_path=None if a.dry_run else ck_path, pause=a.pause, fh=fh,
                 ingest_fn=lambda d: ingest.ingest_date(
                     d, env=env, fh=fh, max_attempts=a.max_attempts,
-                    dry_run=a.dry_run, backoff=[0, 120], only_stores=[store]))
+                    dry_run=a.dry_run, backoff=[0, 120], only_stores=[store],
+                    trigger="backfill"))
         except ScopeError as e:
             ingest.log(f"refusing: {e}", fh)
             return ingest.EXIT_HARD_FAILURE

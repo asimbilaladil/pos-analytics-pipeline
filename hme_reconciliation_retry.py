@@ -42,12 +42,18 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hme_load            # noqa: E402
 import hme_daily_ingest as ingest  # noqa: E402
+import hme_recovery as recovery  # noqa: E402
 
 CHICAGO = ingest.CHICAGO
 LOG_DIR = ingest.LOG_DIR
 LOCK_PATH = ingest.LOCK_PATH
 ENV_FILE = ingest.ENV_FILE
-RETRY_VERSION = "hme_reconciliation_retry/1.1.0"
+RETRY_VERSION = "hme_reconciliation_retry/1.2.0"
+# Staged activation: the recovery path below (failed-but-recoverable days and
+# store-level gaps) runs only when HME_RETRY_RECOVERY=1 (systemd drop-in, see
+# docs/HME_RECOVERY.md). Off, the retry plans and LOGS what it would do and
+# behaves exactly as 1.1.0 otherwise.
+RETRY_RECOVERY = os.environ.get("HME_RETRY_RECOVERY", "0") == "1"
 
 EXIT_OK = ingest.EXIT_OK
 EXIT_HARD_FAILURE = ingest.EXIT_HARD_FAILURE
@@ -188,6 +194,20 @@ def assess_retry_eligibility(run, *, verified_expected=None):
                   "and tenant scope OK: a source report may not have settled")
 
 
+def recovery_plan(conn, target):
+    """Since 1.2.0 the retry also recovers what assess_retry_eligibility()
+    leaves alone, when hme_recovery classifies it as recoverable:
+      * a day whose every extraction failed on a recoverable cause (source not
+        fresh -- e.g. 2026-12-04/05 -- or the login page unavailable before any
+        password was submitted): NETWORK re-extract;
+      * a loaded day whose remaining unverified stores are recoverable (a
+        quarantined goal observation, a late or briefly invisible store):
+        STORES re-extract, loading only those stores.
+    Login failures and safety aborts are never in either list."""
+    st = recovery.read_date_state(conn, target)
+    return recovery.plan_date(target, st)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=None,
@@ -237,12 +257,50 @@ def main():
                 f"status={(run or {}).get('status')} "
                 f"reconciliation_ok={(run or {}).get('reconciliation_ok')}")
             if not eligible:
-                say(f"NO-OP: {reason}")
-                return EXIT_NOOP
+                conn = hme_load.connect()
+                try:
+                    plan = recovery_plan(conn, target)
+                finally:
+                    conn.close()
+                if plan["action"] not in (recovery.NETWORK, recovery.STORES):
+                    say(f"NO-OP: {reason}; recovery plan {plan['action']}: {plan['reason']}")
+                    return EXIT_NOOP
+                say(f"RECOVERY ({plan['action']}"
+                    + (f" {','.join(plan['stores'])}" if plan["stores"] else "")
+                    + f"): {plan['reason']}")
+                if args.check_only:
+                    say("check-only: not extracting")
+                    return EXIT_NOOP
+                if not RETRY_RECOVERY:
+                    say("not executed: HME_RETRY_RECOVERY is off (staged activation)")
+                    return EXIT_NOOP
+                import hme_gap_sweep as sweep
+                env = ingest.load_env_file(ENV_FILE)
+                conn = hme_load.connect()
+                try:
+                    ingest.refresh_tenant_inventory(conn, fh)
+                finally:
+                    conn.close()
+                code, _res, why = sweep.execute(plan, trigger="retry", env=env, fh=fh,
+                                                dry_run=args.dry_run)
+                say(f"recovery exit {code}: {why}")
+                return code
             say(f"ELIGIBLE: {reason}")
             if args.check_only:
                 say("check-only: not extracting")
                 return EXIT_NOOP
+            conn = hme_load.connect()
+            try:
+                allowed, why = recovery.login_guard(conn, trigger="retry", env_file=ENV_FILE)
+            finally:
+                conn.close()
+            if not allowed:
+                say(f"LOGIN GUARD: {why}; not extracting")
+                ingest._record(target, trigger="retry", attempt=1,
+                               started=datetime.datetime.now(datetime.timezone.utc),
+                               outcome=recovery.SKIPPED_LOGIN_GUARD, recoverable=False,
+                               dry_run=args.dry_run, detail={"reason": why}, fh=fh)
+                return EXIT_HARD_FAILURE
 
             env = ingest.load_env_file(ENV_FILE)
             conn = hme_load.connect()
@@ -252,9 +310,18 @@ def main():
                 conn.close()
 
             started = datetime.datetime.now(datetime.timezone.utc)
+            ingest.LAST_EXTRACTOR_OUTPUT["stdout"] = ""
             rc, facts_path = ingest.run_extractor(target, env, fh)
+            out = ingest.LAST_EXTRACTOR_OUTPUT["stdout"]
             if rc != 0 or not facts_path:
-                say(f"retry extraction failed: rc={rc}"
+                fdoc = ingest._read_doc_since(facts_path, started.timestamp()) if rc == 3 else None
+                outcome, recoverable, login_failed, det = recovery.classify_extractor_result(
+                    rc, out, fdoc)
+                ingest._record(target, trigger="retry", attempt=1, started=started,
+                               outcome=outcome, recoverable=recoverable,
+                               login_failed=login_failed, rc=rc, dry_run=args.dry_run,
+                               detail=det, fh=fh)
+                say(f"retry extraction failed: rc={rc} [{outcome}]"
                     + ("" if facts_path else "; no facts file produced"))
                 # A failed retry leaves the earlier PARTIAL record standing;
                 # nothing is written and nothing is made worse.
@@ -265,6 +332,9 @@ def main():
             if doc.get("business_date") != target:
                 say(f"refusing to load: facts business_date "
                     f"{doc.get('business_date')} != target {target}")
+                ingest._record(target, trigger="retry", attempt=1, started=started,
+                               outcome=recovery.DATE_MISMATCH, recoverable=False, rc=rc,
+                               dry_run=args.dry_run, detail={"login_ok": True}, fh=fh)
                 return EXIT_HARD_FAILURE
             doc["retry_of_run_id"] = prev_id
 
@@ -285,11 +355,21 @@ def main():
                     freshness=doc.get("freshness_detail"),
                     extractor_version=doc.get("extractor_version"))
                 say(f"recorded failed run_id={rid}")
+                ingest._record(target, trigger="retry", attempt=1, started=started,
+                               outcome=recovery.LOAD_ABORTED, recoverable=False, rc=rc,
+                               run_id=rid, dry_run=args.dry_run,
+                               detail={"login_ok": True, "reason": str(e)[:300]}, fh=fh)
                 return EXIT_HARD_FAILURE
             finally:
                 if not conn.closed:
                     conn.close()
 
+            ingest._record(target, trigger="retry", attempt=1, started=started,
+                           outcome=recovery.LOADED, recoverable=False, rc=rc,
+                           run_id=None if args.dry_run else res["run_id"], dry_run=args.dry_run,
+                           detail={"login_ok": True, "status": res["status"],
+                                   "reconciliation_ok": res["reconciliation_ok"],
+                                   "store_results": ingest.loader_summary(res)}, fh=fh)
             say(f"retry run_id={res['run_id']} (previous run_id={prev_id} left "
                 f"untouched as the audit record) status={res['status']} "
                 f"stores={res['store_count']} recon_ok={res['reconciliation_ok']}")

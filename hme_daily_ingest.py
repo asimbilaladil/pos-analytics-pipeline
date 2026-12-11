@@ -34,6 +34,7 @@ import zoneinfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hme_load  # noqa: E402
+import hme_recovery as recovery  # noqa: E402
 
 CHICAGO = zoneinfo.ZoneInfo("America/Chicago")
 DOWNLOADER = os.environ.get("HME_DOWNLOADER_DIR", "/opt/hme-report-downloader")
@@ -41,7 +42,7 @@ RAW_DIR = os.environ.get("HME_RAW_DIR", "/var/lib/laynes/hme/raw")
 LOG_DIR = os.environ.get("HME_LOG_DIR", "/var/lib/laynes/hme/logs")
 LOCK_PATH = os.environ.get("HME_LOCK_PATH", "/var/lib/laynes/hme/state/ingest.lock")
 ENV_FILE = os.environ.get("HME_ENV_FILE", "/etc/laynes/hme-downloader.env")
-ORCHESTRATOR_VERSION = "hme_daily_ingest/1.4.0"
+ORCHESTRATOR_VERSION = "hme_daily_ingest/1.5.0"
 
 # --- process exit contract (shared with hme_reconciliation_retry.py) --------
 # systemd's SuccessExitStatus decides which of these light the unit red. The
@@ -267,8 +268,20 @@ def refresh_tenant_inventory(conn, fh):
     return len(inv)
 
 
+# stdout of the most recent extractor run, used only to classify a failure
+# (e.g. whether the login completed). Never contains credentials.
+LAST_EXTRACTOR_OUTPUT = {"stdout": ""}
+
+
+# Hard ceiling on one extractor invocation; a normal run takes 5-6 minutes.
+EXTRACTOR_TIMEOUT_S = 1800
+RC_EXTRACTOR_TIMEOUT = recovery.RC_EXTRACTOR_TIMEOUT
+
+
 def run_extractor(date, env, fh):
-    """Returns (returncode, facts_path_or_None)."""
+    """Returns (returncode, facts_path_or_None). The extractor's stdout is kept
+    in LAST_EXTRACTOR_OUTPUT for failure classification."""
+    LAST_EXTRACTOR_OUTPUT["stdout"] = ""
     cmd = [os.path.join(DOWNLOADER, ".venv/bin/python"),
            os.path.join(DOWNLOADER, "hme_querydata.py"), "--date", date]
     if PARTIAL_STORES:
@@ -276,8 +289,24 @@ def run_extractor(date, env, fh):
     child = dict(os.environ)
     child.update(env)
     child["HME_RAW_DIR"] = RAW_DIR
-    proc = subprocess.run(cmd, cwd=DOWNLOADER, env=child,
-                          capture_output=True, text=True, timeout=1800)
+    try:
+        proc = subprocess.run(cmd, cwd=DOWNLOADER, env=child,
+                              capture_output=True, text=True, timeout=EXTRACTOR_TIMEOUT_S)
+    except subprocess.TimeoutExpired as e:
+        # 2026-12-10: attempt 3 for 12-09 hung for the full 30 min; the uncaught
+        # TimeoutExpired killed the orchestrator before any run row was written,
+        # so the day showed "no ingestion run" instead of a recorded failure.
+        # The killed extractor writes no facts. Its partial output is kept so the
+        # classifier can tell whether the login had completed.
+        def _txt(b):
+            return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
+        so, se = _txt(e.stdout), _txt(e.stderr)
+        LAST_EXTRACTOR_OUTPUT["stdout"] = so + "\n" + se[-4000:]
+        for line in so.splitlines():
+            log(f"  [extract] {line}", fh)
+        log(f"  [extract] TIMED OUT after {EXTRACTOR_TIMEOUT_S}s; extractor killed", fh)
+        return RC_EXTRACTOR_TIMEOUT, None
+    LAST_EXTRACTOR_OUTPUT["stdout"] = (proc.stdout or "") + "\n" + (proc.stderr or "")[-4000:]
     for line in (proc.stdout or "").splitlines():
         log(f"  [extract] {line}", fh)
     if proc.returncode != 0:
@@ -290,6 +319,49 @@ def run_extractor(date, env, fh):
          if f.startswith("querydata-facts") and f.endswith(".json")),
         key=os.path.getmtime, reverse=True) if os.path.isdir(os.path.join(RAW_DIR, date)) else []
     return proc.returncode, (candidates[0] if candidates else None)
+
+
+def _read_doc_since(path, since_epoch):
+    """The facts document at `path` if THIS attempt wrote it (mtime >= start)."""
+    try:
+        if path and os.path.getmtime(path) >= since_epoch:
+            with open(path) as f:
+                return json.load(f)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _record(target, *, trigger, attempt, started, outcome, recoverable, login_failed=False,
+            rc=None, run_id=None, only_stores=None, dry_run=False, detail=None, fh=None):
+    """Audit one extractor invocation. Never lets an audit failure hide the
+    ingest outcome: a database problem here is logged, not raised."""
+    try:
+        conn = hme_load.connect()
+        try:
+            recovery.record_attempt(conn, target, trigger=trigger, attempt=attempt,
+                                    started_at=started, outcome=outcome,
+                                    recoverable=recoverable, login_failed=login_failed,
+                                    extractor_rc=rc, run_id=run_id, store_scope=only_stores,
+                                    dry_run=dry_run, detail=detail)
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001
+        log(f"warning: could not record the attempt ({type(e).__name__}: {e})", fh)
+
+
+def _login_allowed(trigger, fh):
+    try:
+        conn = hme_load.connect()
+        try:
+            return recovery.login_guard(conn, trigger=trigger, env_file=ENV_FILE)
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001
+        # Automatic recovery fails closed. The scheduled daily run keeps its
+        # pre-guard behaviour (one attempt; a failed login still ends the loop).
+        why = f"login guard could not be evaluated ({type(e).__name__})"
+        return trigger not in recovery.AUTO_TRIGGERS, why
 
 
 def classify_store_results(res, log=None):
@@ -310,13 +382,18 @@ def classify_store_results(res, log=None):
 
 
 def ingest_date(target, *, env, fh, max_attempts=MAX_ATTEMPTS, dry_run=False,
-                backoff=None, only_stores=None):
+                backoff=None, only_stores=None, trigger="daily"):
     """Extract -> load ONE business date. Caller holds the lock.
 
     Returns (exit_code, load_result_or_None, reason). Retries only a failed
     extraction (no facts produced); a loaded day is never re-extracted here,
     so a store that is absent for a structural reason (no access) does not
     burn three attempts and 37 minutes.
+
+    Every extractor invocation is classified and audited (hme_extract_attempt).
+    Before each one the login guard is consulted; a failed LOGIN ends the loop
+    at once -- HME locks the account after 5 failed logins, so a rejected
+    password is never re-submitted by a backoff loop.
     """
     backoff = BACKOFF_SECONDS if backoff is None else backoff
     scope_kw = {"only_stores": list(only_stores)} if only_stores else {}
@@ -329,11 +406,41 @@ def ingest_date(target, *, env, fh, max_attempts=MAX_ATTEMPTS, dry_run=False,
             time.sleep(delay)
         log(f"--- attempt {attempt}/{max_attempts} ---", fh)
 
+        allowed, why = _login_allowed(trigger, fh)
+        if not allowed:
+            last_reason = f"LOGIN GUARD: {why}"
+            log(f"attempt {attempt} not started: {last_reason}", fh)
+            _record(target, trigger=trigger, attempt=attempt,
+                    started=datetime.datetime.now(datetime.timezone.utc),
+                    outcome=recovery.SKIPPED_LOGIN_GUARD, recoverable=False,
+                    only_stores=only_stores, dry_run=dry_run, detail={"reason": why}, fh=fh)
+            break
+        a_started = datetime.datetime.now(datetime.timezone.utc)
+        LAST_EXTRACTOR_OUTPUT["stdout"] = ""
         rc, facts_path = run_extractor(target, env, fh)
+        out = LAST_EXTRACTOR_OUTPUT["stdout"]
         if rc != 0 or not facts_path:
+            fdoc = _read_doc_since(facts_path, a_started.timestamp()) if rc == 3 else None
+            outcome, recoverable, login_failed, det = recovery.classify_extractor_result(
+                rc, out, fdoc)
             last_reason = (f"extractor rc={rc}"
-                           + ("" if facts_path else "; no facts file produced"))
+                           + (f" (timed out after {EXTRACTOR_TIMEOUT_S}s, login "
+                              f"{'ok' if det.get('login_ok') else 'not confirmed'})"
+                              if det.get("timed_out") else "")
+                           + ("" if facts_path else "; no facts file produced")
+                           + f" [{outcome}"
+                           + (": not fresh: " + ", ".join(det["failed_freshness_flags"])
+                              if det.get("failed_freshness_flags") else "")
+                           + (": " + det["failure_rule"] if det.get("failure_rule") else "")
+                           + "]")
             log(f"attempt {attempt} failed: {last_reason}", fh)
+            _record(target, trigger=trigger, attempt=attempt, started=a_started,
+                    outcome=outcome, recoverable=recoverable, login_failed=login_failed,
+                    rc=rc, only_stores=only_stores, dry_run=dry_run, detail=det, fh=fh)
+            if login_failed:
+                log("login failed: no further attempt in this run (HME locks the "
+                    "account after 5 failed logins)", fh)
+                break
             continue
 
         with open(facts_path) as f:
@@ -343,6 +450,10 @@ def ingest_date(target, *, env, fh, max_attempts=MAX_ATTEMPTS, dry_run=False,
             last_reason = (f"facts business_date {doc.get('business_date')} "
                            f"!= target {target}")
             log(f"attempt {attempt} aborted: {last_reason}", fh)
+            _record(target, trigger=trigger, attempt=attempt, started=a_started,
+                    outcome=recovery.DATE_MISMATCH, recoverable=False, rc=rc,
+                    only_stores=only_stores, dry_run=dry_run,
+                    detail={"login_ok": True, "reason": last_reason}, fh=fh)
             break
 
         conn = hme_load.connect()
@@ -369,11 +480,23 @@ def ingest_date(target, *, env, fh, max_attempts=MAX_ATTEMPTS, dry_run=False,
                 **({"store_scope": only_stores} if only_stores else {}))
             log(f"recorded failed run_id={rid} status={status}", fh)
             conn.close()
+            _record(target, trigger=trigger, attempt=attempt, started=a_started,
+                    outcome=recovery.LOAD_ABORTED,
+                    recoverable=isinstance(e, hme_load.StoreNotInExtract), rc=rc,
+                    run_id=rid, only_stores=only_stores, dry_run=dry_run,
+                    detail={"login_ok": True, "reason": str(e)[:300]}, fh=fh)
             return EXIT_HARD_FAILURE, None, last_reason   # never retry a safety abort
         finally:
             if not conn.closed:
                 conn.close()
 
+        _record(target, trigger=trigger, attempt=attempt, started=a_started,
+                outcome=recovery.LOADED, recoverable=False, rc=rc,
+                run_id=None if dry_run else res["run_id"], only_stores=only_stores,
+                dry_run=dry_run,
+                detail={"login_ok": True, "status": res["status"],
+                        "reconciliation_ok": res["reconciliation_ok"],
+                        "store_results": loader_summary(res)}, fh=fh)
         verdict = "SUCCESS" if res["status"] == "succeeded" else "PARTIAL"
         log(f"{verdict} run_id={res['run_id']} status={res['status']} "
             f"stores={res['store_count']} "
@@ -418,6 +541,14 @@ def ingest_date(target, *, env, fh, max_attempts=MAX_ATTEMPTS, dry_run=False,
         finally:
             conn.close()
     return EXIT_HARD_FAILURE, None, last_reason
+
+
+def loader_summary(res):
+    """{status/reason: [establishment ids]} -- compact, for the attempt audit."""
+    by = {}
+    for r in res.get("store_results") or []:
+        by.setdefault(f"{r['status']}/{r['reason_code']}", []).append(r["revel_establishment_id"])
+    return {k: sorted(v) for k, v in sorted(by.items())}
 
 
 def acquire_lock(fh):

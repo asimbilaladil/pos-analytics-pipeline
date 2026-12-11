@@ -1,0 +1,27 @@
+[Unit]
+Description=HME 14-day gap sweep (recover recoverable missing / unverified store-days)
+Documentation=file:///root/pos-analytics-pipeline-release/docs/HME_RECOVERY.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Same release checkout, venv, credentials handling, raw/log directories and
+# lock as hme-daily-ingest and hme-reconciliation-retry, so the three jobs can
+# never overlap (the sweep exits 75 while another HME job holds the lock).
+WorkingDirectory=/root/pos-analytics-pipeline-release
+ExecStart=/root/pos-analytics-pipeline/venv/bin/python /root/pos-analytics-pipeline-release/hme_gap_sweep.py
+Environment=HME_ENV_FILE=/etc/laynes/hme-downloader.env
+Environment=HME_DOWNLOADER_DIR=/opt/hme-report-downloader
+Environment=HME_RAW_DIR=/var/lib/laynes/hme/raw
+Environment=HME_LOG_DIR=/var/lib/laynes/hme/logs
+# At most 3 dates x (one extraction ~6 min + 2 min pause), well inside this.
+TimeoutStartSec=3600
+# Exit contract (hme_gap_sweep.py):
+#   0  nothing left that this run could fix (including "nothing to do")
+#   4  recovery attempted, store-days still not verified -- red on purpose
+#   1  an extraction failed, or the login guard blocked recoverable work -- red
+#   75 another HME job holds the lock
+SuccessExitStatus=0 75
+StandardOutput=append:/var/lib/laynes/hme/logs/gap-sweep.service.log
+StandardError=append:/var/lib/laynes/hme/logs/gap-sweep.service.log

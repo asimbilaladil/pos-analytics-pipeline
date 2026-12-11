@@ -48,7 +48,7 @@ CHECK_STORE = "store_day_trust"
 
 _RUNS_SQL = """
 SELECT run_id, business_date, attempt, status, reconciliation_ok, reconciliation_detail,
-       store_count, verified_store_count, started_at, finished_at, loader_version
+       store_count, verified_store_count, started_at, finished_at, loader_version, warnings
 FROM hme_ingest_run
 WHERE business_date BETWEEN %(lo)s AND %(hi)s AND store_scope IS NULL
 ORDER BY business_date, run_id
@@ -76,6 +76,7 @@ SELECT DISTINCT ON (r.business_date, r.revel_establishment_id)
 FROM hme_store_ingest_result r
 JOIN hme_ingest_run h ON h.run_id = r.run_id AND h.store_scope IS NULL
 WHERE r.business_date BETWEEN %(lo)s AND %(hi)s AND r.revel_establishment_id IS NOT NULL
+  AND r.reason_code <> 'VERIFIED_KEPT'
 ORDER BY r.business_date, r.revel_establishment_id, r.run_id DESC
 """
 
@@ -97,8 +98,22 @@ SELECT x.run_id, x.business_date, x.revel_establishment_id AS establishment_id,
        x.hme_store_number, x.status, x.reason_code
 FROM hme_store_ingest_result x
 WHERE x.business_date BETWEEN %(lo)s AND %(hi)s
+  AND x.reason_code <> 'VERIFIED_KEPT'
 ORDER BY x.business_date, x.run_id
 """
+
+# Every extractor invocation and recovery decision (migration 73). Optional: a
+# monitor without access (or a database before 73) still produces every verdict,
+# just without the retry history.
+_ATTEMPTS_SQL = """
+/* hme_extract_attempts */
+SELECT business_date, trigger, outcome, recoverable, login_failed, store_scope,
+       finished_at, detail
+FROM hme_extract_attempt
+WHERE business_date BETWEEN %(lo)s AND %(hi)s
+ORDER BY business_date, attempt_id
+"""
+AUTO_TRIGGERS = ("retry", "sweep")
 
 # The figures currently stored (what AI Chat / MCP serve) and the run that wrote them.
 _DAILY_SQL = """
@@ -280,6 +295,13 @@ def days(ctx) -> list[CheckResult]:
     all_results: dict[str, list[dict]] = {}
     for r in rows(pg, _ALL_RESULTS_SQL, p):
         all_results.setdefault(r["business_date"].isoformat(), []).append(r)
+    attempts: dict[str, list[dict]] | None = {}
+    try:
+        for r in rows(pg, _ATTEMPTS_SQL, p):
+            attempts.setdefault(r["business_date"].isoformat(), []).append(r)
+    except Exception:
+        pg.rollback()
+        attempts = None
     try:
         daily = {(str(r["hme_store_number"]), r["business_date"].isoformat()): r
                  for r in rows(pg, _DAILY_SQL, p)}
@@ -329,15 +351,18 @@ def days(ctx) -> list[CheckResult]:
         failed = _failed_checks(latest) if latest else []
         rep = (None, "no network run")
         settling_only = bool(failed) and set(failed) <= settling
+        day_att = None if attempts is None else attempts.get(d, [])
+        ev["recovery"] = _recovery_status(day_att, None)
         if latest is None:
             failed_runs = [r for r in day_runs if r["status"] not in ("succeeded", "partial")]
+            cat, title, actual = _day_failure(failed_runs, day_att)
+            ev["affected_stores"] = [m["store_name"] for m in mapped]
             out.append(CheckResult(
                 state=FAIL, severity=CRITICAL if after_retry else HIGH,
-                category="ingestion_failed" if failed_runs else "missing_ingestion",
-                title=("HME ingestion failed for the day" if failed_runs
-                       else "No HME ingestion run for the day"),
-                actual=(f"{len(failed_runs)} failed run(s)" if failed_runs else "no run"),
-                evidence=ev, actions=_actions("missing"), **net))
+                category=cat, title=title,
+                actual=f"{actual}; all {len(mapped)} mapped stores have no HME data",
+                evidence=ev, actions=_actions("missing" if cat == "missing_ingestion" else cat),
+                **net))
         elif latest["reconciliation_ok"]:
             out.append(CheckResult(state=OK, title="HME network reconciled", evidence=ev,
                                    actual=f"run {latest['run_id']} reconciled", **net))
@@ -370,12 +395,69 @@ def days(ctx) -> list[CheckResult]:
 
         for m in mapped:
             out.append(_store_result(ctx, m, d, trust, results, all_results.get(d, []),
-                                     after_retry, accepted_stores, settling_only, latest))
+                                     after_retry, accepted_stores, settling_only, latest,
+                                     day_att))
     ctx.source_status(SRC_HME, last_ok, {
         "mapped_stores": len(mapped),
         # Authoritative coverage for the dashboard: active VERIFIED hme_store_mapping rows.
         "covered_stores": [{"id": m["establishment_id"], "name": m["store_name"]} for m in mapped]})
     return out
+
+
+def _day_failure(failed_runs, day_att):
+    """(category, title, actual) for a day with no loaded network run. Names the
+    failure class: a refused extract (validation), a login problem, or another
+    ingestion failure. Every store of the day is covered by THIS incident."""
+    if not failed_runs:
+        return "missing_ingestion", "No HME ingestion run for the day", "no run"
+    last = None
+    for a in reversed(day_att or []):
+        if a["outcome"] not in ("ESCALATED",):
+            last = a
+            break
+    warn = " ".join((failed_runs[-1].get("warnings") or []))
+    outcome = (last or {}).get("outcome")
+    if outcome in ("LOGIN_REJECTED", "SKIPPED_LOGIN_GUARD") or "LOGIN" in warn.upper():
+        return ("login_rejected", "HME login rejected: automatic retries stopped",
+                f"{len(failed_runs)} failed run(s); {warn[:160] or outcome}")
+    if outcome == "NOT_FRESH" or "rc=3" in warn:
+        flags = ((last or {}).get("detail") or {}).get("failed_freshness_flags") or []
+        if not flags and "not fresh:" in warn:
+            flags = [warn.split("not fresh:", 1)[1].split("]")[0].strip()]
+        return ("extract_refused", "HME extract refused by validation for the day",
+                "extract refused: " + (", ".join(flags) if flags else "source not fresh"))
+    return ("ingestion_failed", "HME ingestion failed for the day",
+            f"{len(failed_runs)} failed run(s); {warn[:260] or 'no detail'}")
+
+
+def _recovery_status(day_att, hme_store):
+    """Retry history for a date (optionally one HME store): automatic attempts,
+    the last one, and whether recovery was escalated for review. None when the
+    attempt audit is unavailable."""
+    if day_att is None:
+        return None
+    rel = [a for a in day_att
+           if hme_store is None or a.get("store_scope") is None
+           or str(hme_store) in [str(x) for x in a["store_scope"]]]
+    auto = [a for a in rel if a["trigger"] in AUTO_TRIGGERS
+            and a["outcome"] not in ("ESCALATED", "SKIPPED_LOGIN_GUARD")]
+    last = rel[-1] if rel else None
+    esc = [a for a in rel if a["outcome"] == "ESCALATED"]
+    return {"attempts": len(rel), "automatic_attempts": len(auto),
+            "last_attempt_at": last["finished_at"].isoformat() if last else None,
+            "last_attempt_trigger": last["trigger"] if last else None,
+            "last_attempt_outcome": last["outcome"] if last else None,
+            "escalated": bool(esc and (not auto or esc[-1]["finished_at"] >= auto[-1]["finished_at"]))}
+
+
+def _goal_actual(detail) -> str | None:
+    for v in (detail or {}).get("unverified_datasets") or []:
+        try:
+            return (f"goal buckets {v['goal_bucket_cars']} cars vs Performance Analysis "
+                    f"{v['pa_total_orders']} orders ({int(v['difference']):+d})")
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 def _diff(run) -> str | None:
@@ -421,7 +503,7 @@ def _closure_gate(ctx, est, d, t, res, day_results, latest):
 
 
 def _store_result(ctx, m, d, trust, results, day_results, after_retry, accepted, settling_only,
-                  latest):
+                  latest, day_att=None):
     est = m["establishment_id"]
     base = dict(source=SRC_HME, check=CHECK_STORE, store_id=est, store_name=m["store_name"],
                 business_date=d, expected="store-day VERIFIED")
@@ -454,29 +536,41 @@ def _store_result(ctx, m, d, trust, results, day_results, after_retry, accepted,
     if rec is not None:
         ev["closure_not_accepted"] = why
         ev["closure"] = rec
+    ev["recovery"] = _recovery_status(day_att, m["hme_store_number"])
     if latest is None and not t:
-        # The day-level incident already covers a missing run; the store has no data yet.
-        return CheckResult(state=PENDING if not after_retry else FAIL,
-                           severity=HIGH, category="missing_ingestion",
-                           title="No HME data for the store-day (no ingestion run)",
-                           actual="no data", evidence=ev, actions=_actions("missing"), **base)
+        # The whole day failed: ONE day-level incident covers every store (it names
+        # them and the failed rule). No per-store incident is raised -- 11
+        # identical store incidents for one global failure hid the real cause.
+        # PENDING never resolves an incident already open for this store-day.
+        return CheckResult(state=PENDING, category="covered_by_day",
+                           title="No HME data for the store-day: covered by the day-level incident",
+                           actual="no data", evidence=ev, **base)
     cat = {"RECONCILIATION_MISMATCH": "store_reconciliation_mismatch",
+           "GOAL_UNVERIFIED": "goal_unverified",
            "NO_ACCESS": "no_access", "NO_DATA": "no_data",
            "INGEST_ERROR": "ingest_error"}.get(reason or "", "missing")
     if not after_retry and cat == "store_reconciliation_mismatch" and settling_only:
         return CheckResult(state=PENDING, category="settling",
                            title="HME store figures settling; retry pending", evidence=ev, **base)
     title = {
+        "goal_unverified": "HME goal counts do not match Performance Analysis",
         "store_reconciliation_mismatch": "HME store-day did not reconcile",
         "no_access": "HME store not visible to the account (NO_ACCESS)",
         "no_data": "HME returned no data for the store",
         "ingest_error": "HME store ingestion error",
         "missing": "HME store-day missing",
     }[cat]
+    actual = f"{status or 'no row'} / {reason or 'no trust row'}"
+    if cat == "goal_unverified":
+        actual = _goal_actual(detail) or actual
+        ev["validation_rule"] = "goal buckets A..E must equal Performance Analysis total orders"
+        ev["data_state"] = ("figures loaded and preserved as PARTIAL; goal data rejected; "
+                            "not served by AI Chat / MCP until verified")
+    if (ev.get("recovery") or {}).get("escalated"):
+        title += ": automatic recovery exhausted"
     return CheckResult(state=FAIL, severity=HIGH if after_retry else WARNING, category=cat,
                        title=title + ("" if after_retry else " (retry pending)"),
-                       actual=f"{status or 'no row'} / {reason or 'no trust row'}",
-                       evidence=ev, actions=_actions(cat), **base)
+                       actual=actual, evidence=ev, actions=_actions(cat), **base)
 
 
 def _actions(cat: str) -> list[str]:
@@ -508,6 +602,27 @@ def _actions(cat: str) -> list[str]:
             "The HME account cannot see this store for the day. Check the store's access "
             "in the HME portal (user/store permissions).", excluded],
         "no_data": ["HME returned no rows for the store: confirm whether it traded.", excluded],
+        "goal_unverified": [
+            "HME's goal report counted a different number of cars than Performance "
+            "Analysis for this store-day. Its figures are stored as PARTIAL and its goal "
+            "observation was not applied to goal history.",
+            "The 10:15 retry and the gap sweep re-extract it automatically (bounded). If the "
+            "difference persists after escalation, compare the two reports in the HME portal "
+            "before accepting either number.", excluded],
+        "extract_refused": [
+            "The extractor refused the whole day on a validation rule named in 'actual' "
+            "(a wrong-date-range capture, coverage, or an unsettled source). Read the "
+            "attempt log in /var/lib/laynes/hme/logs/ for the date.",
+            "The retry and gap sweep re-extract recoverable refusals automatically (bounded); "
+            "see evidence.recovery for attempts and escalation.", excluded],
+        "login_rejected": [
+            "HME rejected the integration login. Automatic logins are stopped (HME locks "
+            "the account after 5 failed attempts).",
+            "Check the account in the HME portal and update /etc/laynes/hme-downloader.env; "
+            "updating that file re-enables automatic retries.", excluded],
+        "ingestion_failed": [
+            "The day failed for a reason automatic recovery does not retry. Read the ingest "
+            "log for the date before anything else.", excluded],
         "ingest_error": ["Read the ingest log for the run; the store row failed to load.",
                          excluded],
     }.get(cat, [excluded])

@@ -1779,15 +1779,19 @@ v_hme_day_completeness_llm — one row per business_date
     verified_observed/expected_count, counts_consistent
 
 v_hme_store_day_trust_llm  — establishment_id x business_date (one row per loaded
-    store-day): trust_status (VERIFIED / UNVERIFIED), grade_source,
-    store_result_status, store_result_reason, store_check_failed
+    store-day): trust_status (VERIFIED / PARTIAL / UNVERIFIED), grade_source,
+    store_result_status, store_result_reason, store_check_failed.
+    PARTIAL = figures loaded but this store's HME goal counts did not match
+    Performance Analysis (store_result_reason GOAL_UNVERIFIED): provisional,
+    never final. Only VERIFIED store-days are ever served in figures.
 
 v_hme_store_status_llm     — one row per Laynes establishment (no scope needed)
     establishment_id, store_name, hme_mapping_status (VERIFIED / UNMAPPED),
     latest_business_date (latest date with HME data for THIS store),
     latest_result_date, latest_result_status (SUCCESS / PARTIAL / SKIPPED /
     FAILED), latest_result_reason (OK / FACT_SET_MISSING /
-    RECONCILIATION_MISMATCH / UNMAPPED / NO_ACCESS / NO_DATA / INGEST_ERROR)
+    RECONCILIATION_MISMATCH / GOAL_UNVERIFIED / UNMAPPED / NO_ACCESS / NO_DATA /
+    INGEST_ERROR)
 
 HME rules — these are not stylistic, they change what is true:
   * HME is authoritative for drive-thru OPERATIONS (cars, timing, goals,
@@ -5011,7 +5015,11 @@ def _hme_store_day_phrase(store: str, items: list) -> str:
     this store's own check failed)' -- one store, its dates and their reasons."""
     by_reason: dict = {}
     for u in items:
-        if u.get("store_result_status"):
+        if u.get("store_result_reason") == "GOAL_UNVERIFIED":
+            why = (f"{u.get('store_result_status')} / GOAL_UNVERIFIED: HME's goal report "
+                   "counted a different number of cars than Performance Analysis, so this "
+                   "store-day is provisional, not final")
+        elif u.get("store_result_status"):
             why = f"{u['store_result_status']} / {u.get('store_result_reason')}"
             if u.get("store_check_failed"):
                 why += ": this store's own check failed"

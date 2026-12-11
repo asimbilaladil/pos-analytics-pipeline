@@ -231,8 +231,15 @@ try:
     check("an empty response never overwrites a valid historical row",
           cur.fetchone() == shep_before and shep_before is not None)
     s3 = {x["revel_establishment_id"]: x for x in r3["store_results"]}
-    check("...and that store is reported PARTIAL / FACT_SET_MISSING, not SUCCESS",
-          (s3[15]["status"], s3[15]["reason_code"]) == ("PARTIAL", "FACT_SET_MISSING"))
+    # hme_load 1.8.0: the store-day already held VERIFIED figures, so the run keeps
+    # them (SKIPPED / VERIFIED_KEPT) and records its own grade in the detail.
+    g3 = ((s3[15].get("detail") or {}).get("this_run_grade") or {})
+    check("...and that store is graded PARTIAL / FACT_SET_MISSING, not SUCCESS "
+          "(recorded as VERIFIED_KEPT: the earlier VERIFIED row stands)",
+          (s3[15]["status"], s3[15]["reason_code"]) == ("PARTIAL", "FACT_SET_MISSING")
+          or ((s3[15]["status"], s3[15]["reason_code"]) == ("SKIPPED", "VERIFIED_KEPT")
+              and (g3.get("status"), g3.get("reason_code")) == ("PARTIAL", "FACT_SET_MISSING")),
+          s3[15])
 finally:
     real.rollback()
     real.close()

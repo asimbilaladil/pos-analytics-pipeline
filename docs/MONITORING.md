@@ -98,6 +98,26 @@ How HME settles through the day:
 4. **Non-settling check failing in the morning** (goal D, row sums): it is a
    WARNING until the retry window, then it is escalated to HIGH.
 
+How a failed HME day is reported (migration 73, see `docs/HME_RECOVERY.md`):
+
+- **No loaded network run for the day:** ONE day-level incident. Its
+  category names the failure class: `extract_refused` (with the failed
+  validation rule), `login_rejected` (automatic retries stopped),
+  `ingestion_failed` (with the extractor's own refusal line, e.g. `MANDATORY
+  REPORT FAILED: outliers-client: ...`, or `rc=124 (timed out ...)`) or
+  `missing_ingestion`. Its evidence lists every affected
+  store and the retry history (`evidence.recovery`). The stores report
+  `PENDING` "covered by the day-level incident": no store incident is opened,
+  and none already open is closed.
+- **Day loaded, one store untrusted:** a store incident for that store only.
+  `goal_unverified` reads "HME goal counts do not match Performance Analysis",
+  with the counts and the rule. Its figures are stored as PARTIAL and are never
+  served by AI Chat or MCP.
+- **Automatic recovery** (10:15 retry, 12:45 gap sweep) is shown in
+  `evidence.recovery`: attempts, last attempt, and whether it was escalated (the
+  title then ends "automatic recovery exhausted"). Incidents resolve only when
+  the store-day is VERIFIED, or when the network day reconciles.
+
 ### Store closures versus missing data
 
 A store that did not trade produces no Revel orders and no HME cars, exactly

@@ -1,0 +1,16 @@
+[Unit]
+Description=HME 14-day gap sweep at 12:45 America/Chicago
+
+[Timer]
+# The timezone MUST be part of the OnCalendar expression (see hme-daily-ingest.timer).
+# 12:45 Chicago: after the 05:30 ingest and the 10:15 retry have both had their
+# turn at yesterday, clear of the 04:15 loyalty/labour sync.
+#   CST -> 18:45 UTC, CDT -> 17:45 UTC   (check: systemctl list-timers hme-gap-sweep.timer)
+# NOT installed or enabled by the PR that adds it: see docs/HME_RECOVERY.md.
+OnCalendar=*-*-* 12:45:00 America/Chicago
+Persistent=false
+RandomizedDelaySec=300
+Unit=hme-gap-sweep.service
+
+[Install]
+WantedBy=timers.target
